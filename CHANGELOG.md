@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.1
+
+- Add a native Apple Silicon build for macOS 15 or later alongside the Linux
+  x86-64 build. The macOS archive contains the standalone server executable.
+
 ## v0.2.0
 
 - Initial release of the Blood server for Logseq desktop database graphs,

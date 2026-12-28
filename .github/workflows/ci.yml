@@ -15,7 +15,16 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-24.04
+    name: Verify (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: macos-15
+            platform: macos-arm64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -23,7 +32,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check release tag and extract notes
+      - name: Check release tag
         if: inputs.release
         shell: bash
         run: |
@@ -35,8 +44,12 @@ jobs:
           test "$(git cat-file -t "refs/tags/$tag")" = tag
           git merge-base --is-ancestor HEAD origin/main
           printf 'LOGSEQ_MCP_EXPECTED_VERSION=%s\n' "${tag#v}" >> "$GITHUB_ENV"
+
+      - name: Extract release notes
+        if: inputs.release && runner.os == 'Linux'
+        run: |
           mkdir -p dist
-          awk -v heading="## $tag" '
+          awk -v heading="## $GITHUB_REF_NAME" '
             $0 == heading { found = 1; next }
             found && /^## / { exit }
             found && NF { has_notes = 1 }
@@ -59,25 +72,33 @@ jobs:
           blood --frozen test --engine native --timeout 20
 
       - name: Verify systemd unit against the build
+        if: runner.os == 'Linux'
         run: |
           sed "s|%h/.local/bin/logseq-mcp|$PWD/build/logseq-mcp|" deploy/logseq-mcp.service > "$RUNNER_TEMP/logseq-mcp.service"
           systemd-analyze verify "$RUNNER_TEMP/logseq-mcp.service"
 
       - name: Package tested release
         if: inputs.release
+        shell: bash
+        env:
+          RELEASE_PLATFORM: ${{ matrix.platform }}
         run: |
-          archive="logseq-mcp-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
+          archive="logseq-mcp-${GITHUB_REF_NAME}-${RELEASE_PLATFORM}.tar.gz"
           staging="$RUNNER_TEMP/logseq-mcp-package"
-          mkdir -p "$staging"
+          mkdir -p "$staging" dist
           install -m 0755 build/logseq-mcp "$staging/logseq-mcp"
-          install -m 0644 deploy/logseq-mcp.service "$staging/logseq-mcp.service"
-          tar -czf "dist/$archive" -C "$staging" logseq-mcp logseq-mcp.service
+          files=(logseq-mcp)
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            install -m 0644 deploy/logseq-mcp.service "$staging/logseq-mcp.service"
+            files+=(logseq-mcp.service)
+          fi
+          COPYFILE_DISABLE=1 tar -czf "dist/$archive" -C "$staging" "${files[@]}"
           cd dist
-          sha256sum "$archive" > SHA256SUMS.txt
+          shasum -a 256 "$archive" > SHA256SUMS.txt
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: inputs.release
         with:
-          name: release-linux-x86_64
+          name: release-${{ matrix.platform }}
           path: dist/
           if-no-files-found: error
