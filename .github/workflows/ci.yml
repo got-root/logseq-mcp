@@ -51,11 +51,11 @@ jobs:
           blood pkg fetch
           git diff --exit-code -- package.lock
 
-      - name: Check, lint, build, and test
+      - name: Build, check, lint, and test
         run: |
+          bash scripts/build.sh
           blood --frozen check
           blood --frozen lint
-          blood --frozen build -o build/logseq-mcp
           blood --frozen test --engine native --timeout 20
 
       - name: Verify systemd unit against the build

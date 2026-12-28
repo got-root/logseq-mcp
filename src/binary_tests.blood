@@ -58,7 +58,7 @@ test "compiled binary advertises the modern protocol and the requested release v
     let .Some(server) = meta.get("io.modelcontextprotocol/serverInfo") else { assert false; return }
     assert string_field(server, "name") == .Some("logseq-mcp")
     let .Some(reported) = string_field(server, "version") else { assert false; return }
-    assert reported != ""
+    std.r#test.assert_eq_str("Binary version must match the build version", reported, SERVER_VERSION)
     if version is .Some(expected) {
         std.r#test.assert_eq_str("Release tag version must match the server version", reported, expected)
     }

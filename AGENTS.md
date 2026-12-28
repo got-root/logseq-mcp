@@ -2,8 +2,9 @@
 
 - Write server code and automated tests in Blood. Keep `package.blood`'s
   toolchain pin and `package.lock` aligned. Run the frozen check, lint,
-  build, and native tests in [README.md](README.md). Build before testing:
-  the binary smoke test launches `build/logseq-mcp`.
+  build, and native tests in [README.md](README.md). Run `bash scripts/build.sh`
+  first to generate the server version from `package.blood` and build the
+  executable used by the smoke test.
 - Keep the server generic. Preserve existing tool arguments and receipts
   unless you intentionally change and document the contract. Confirm new
   operations against the relevant Logseq API and distinguish fixture

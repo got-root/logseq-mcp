@@ -127,7 +127,9 @@ fn respond(api: Desktop, catalog: mcp.Catalog, request: http.Request) -> http.Re
     }
     if validate_headers(request, root, method, id) is .Some(error) { return error }
     try {
-        let session = mcp.Session.new(mcp.Session.Config.new("logseq-mcp", "0.2.0"), catalog.clone())?
+        let session = mcp.Session.new(
+            mcp.Session.Config.new("logseq-mcp", SERVER_VERSION.clone()), catalog.clone()
+        )?
         if session.feed(body) is .Some(.CallTool(call)) {
             let result = handle(api, call)
             let _ = session.reply_tool(call.id, move result)

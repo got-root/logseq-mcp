@@ -7,9 +7,9 @@ or restart anyone's local service.
 
 ## Prepare and tag a release
 
-1. Open a release PR. Update the version reported by `server/discover` in
-   [`src/transport.blood`](src/transport.blood) and add an exact `## vX.Y.Z`
-   heading with nonempty notes to [CHANGELOG.md](CHANGELOG.md). Note tool
+1. Open a release PR. Update `version` in [`package.blood`](package.blood)
+   and add an exact `## vX.Y.Z` heading with nonempty notes to
+   [CHANGELOG.md](CHANGELOG.md). Note tool
    contract changes, upgrade steps and what was verified live. Use patch
    versions for compatible fixes and minor versions for features; while the
    project is on `0.x`, call out incompatible changes explicitly and use a
@@ -28,9 +28,10 @@ or restart anyone's local service.
    systemd unit.
 
 The release workflow checks that the tag is annotated, is on `main`'s
-history, and matches the version returned by the compiled server. It runs
-the same validation as the PR workflow. Only its publish job can write
-repository contents, and it downloads and publishes the tested artifact
+history, and matches the version returned by the compiled server. The build
+embeds the manifest version so `server/discover` can report it at runtime.
+The release workflow runs the same validation as the PR workflow. Only its
+publish job can write repository contents, and it publishes the tested artifact
 without rebuilding. CI uses dummy credentials and never calls a live graph.
 
 ## Install or recover

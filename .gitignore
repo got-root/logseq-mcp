@@ -1,4 +1,5 @@
 /build/
+/src/server_version.generated.blood
 
 # Local credentials and configuration
 .env

@@ -5,14 +5,19 @@ lookup, search, and verified writes over modern Streamable HTTP.
 
 ## Build and test
 
-Use Blood `0.0.25` and retain `package.lock` when building from source:
+Use Blood `0.0.25`, Bash, and `jq`. Fetch the pinned packages once for a fresh
+cache, then run the build script before the remaining checks:
 
 ```sh
+blood pkg fetch
+bash scripts/build.sh
 blood --frozen check
 blood --frozen lint
-blood --frozen build -o build/logseq-mcp
 blood --frozen test --engine native --timeout 20
 ```
+
+The build script embeds the `package.blood` version in the executable through
+a generated Blood source file. Re-run it after changing the manifest version.
 
 The native Blood tests exercise the HTTP handler and use a loopback fixture for
 the desktop API. One test launches `build/logseq-mcp` and checks discovery over
