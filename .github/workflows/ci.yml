@@ -47,7 +47,9 @@ jobs:
       - uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
 
       - name: Fetch locked packages
-        run: blood pkg fetch --frozen
+        run: |
+          blood pkg fetch
+          git diff --exit-code -- package.lock
 
       - name: Check, lint, build, and test
         run: |
