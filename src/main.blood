@@ -1,0 +1,389 @@
+namespace logseq_mcp
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+struct EmptyArgs {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct GraphArgs {
+    graph: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct PageArgs {
+    graph: str
+    page: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct BlockArgs {
+    graph: str
+    uuid: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct BlockContentArgs {
+    graph: str
+    uuid: str
+    content: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SearchArgs {
+    graph: str
+    query: str
+    limit: u64 = 20
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct AppendArgs {
+    graph: str
+    page_uuid: str
+    note_uuid: str
+    text: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct PageBlockArgs {
+    graph: str
+    page: str
+    uuid: str
+    content: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct InsertBlockArgs {
+    graph: str
+    target_uuid: str
+    uuid: str
+    content: str
+    sibling: bool = false
+    before: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct CreatePageArgs {
+    graph: str
+    title: str
+    uuid: str
+    parent: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct MoveArgs {
+    graph: str
+    source_uuid: str
+    target_uuid: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct IdentityArgs {
+    graph: str
+    identity: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct RenameArgs {
+    graph: str
+    identity: str
+    title: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct TagArgs {
+    graph: str
+    identity: str
+    tag: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct PropertyArgs {
+    graph: str
+    identity: str
+    key: str
+    value: std.json.Value
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct RemovePropertyArgs {
+    graph: str
+    identity: str
+    key: str
+}
+
+fn handle(api: Desktop, call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Client } {
+    try {
+        match call.name {
+            "active_graph" => {
+                let _ = call.decode<EmptyArgs>()?
+                mcp.Tool.Result.text(std.json.encode(api.graph()?))
+            }
+            "get_page" => {
+                let args = call.decode<PageArgs>()?
+                let page = resolve_page(api, args.graph, args.page)?
+                mcp.Tool.Result.text(std.json.encode(page))
+            }
+            "get_page_blocks" => {
+                let args = call.decode<PageArgs>()?
+                mcp.Tool.Result.text(std.json.encode(read_page_blocks(api, args.graph, args.page)?))
+            }
+            "get_block" => {
+                let args = call.decode<BlockArgs>()?
+                mcp.Tool.Result.text(std.json.encode(read_block(api, args.graph, args.uuid, false)?))
+            }
+            "search" => {
+                let args = call.decode<SearchArgs>()?
+                mcp.Tool.Result.text(std.json.encode(read_search(api, args)?))
+            }
+            "append_note" => {
+                let args = call.decode<AppendArgs>()?
+                mcp.Tool.Result.text(std.json.encode(append_note(api, args)?))
+            }
+            "append_block" => {
+                let args = call.decode<PageBlockArgs>()?
+                mcp.Tool.Result.text(std.json.encode(append_block(api, args.graph, args.page, args.uuid, args.content, false)?))
+            }
+            "prepend_block" => {
+                let args = call.decode<PageBlockArgs>()?
+                mcp.Tool.Result.text(std.json.encode(append_block(api, args.graph, args.page, args.uuid, args.content, true)?))
+            }
+            "insert_block" => {
+                let args = call.decode<InsertBlockArgs>()?
+                mcp.Tool.Result.text(std.json.encode(insert_block(api, args.graph, args.target_uuid, args.uuid, args.content, args.sibling, args.before)?))
+            }
+            "update_block" => {
+                let args = call.decode<BlockContentArgs>()?
+                mcp.Tool.Result.text(std.json.encode(update_block(api, args.graph, args.uuid, args.content)?))
+            }
+            "delete_block" => {
+                let args = call.decode<BlockArgs>()?
+                mcp.Tool.Result.text(delete_block(api, args.graph, args.uuid)?)
+            }
+            "create_page" => {
+                let args = call.decode<CreatePageArgs>()?
+                let made = if args.parent == "" {
+                    create_top_page(api, args.graph, args.title, args.uuid)?
+                } else {
+                    create_sub_page(api, args.graph, args.parent, args.title, args.uuid)?
+                }
+                mcp.Tool.Result.text(std.json.encode(made))
+            }
+            "move_page" => {
+                let args = call.decode<MoveArgs>()?
+                mcp.Tool.Result.text(std.json.encode(move_under(api, args.graph, args.source_uuid, args.target_uuid)?))
+            }
+            "move_block" => {
+                let args = call.decode<MoveArgs>()?
+                mcp.Tool.Result.text(std.json.encode(move_block(api, args)?))
+            }
+            "delete_page" => {
+                let args = call.decode<IdentityArgs>()?
+                mcp.Tool.Result.text(delete_page(api, args.graph, args.identity)?)
+            }
+            "rename_page" => {
+                let args = call.decode<RenameArgs>()?
+                mcp.Tool.Result.text(std.json.encode(rename_page(api, args.graph, args.identity, args.title)?))
+            }
+            "add_tag" => {
+                let args = call.decode<TagArgs>()?
+                mcp.Tool.Result.text(add_tag(api, args.graph, args.identity, args.tag)?)
+            }
+            "remove_tag" => {
+                let args = call.decode<TagArgs>()?
+                mcp.Tool.Result.text(remove_tag(api, args.graph, args.identity, args.tag)?)
+            }
+            "set_property" => {
+                let args = call.decode<PropertyArgs>()?
+                mcp.Tool.Result.text(set_property(api, args.graph, args.identity, args.key, args.value)?)
+            }
+            "remove_property" => {
+                let args = call.decode<RemovePropertyArgs>()?
+                mcp.Tool.Result.text(remove_property(api, args.graph, args.identity, args.key)?)
+            }
+            _ => mcp.Tool.Result.error("Unknown tool")
+        }
+    } catch {
+        std.json.Bad { .. } => mcp.Tool.Result.error("Invalid tool arguments")
+        ApiError { message } => mcp.Tool.Result.error(move message)
+    }
+}
+
+const GRAPH_FIELD: str = r#""graph":{"type":"string","description":"URL identity of the intended Logseq graph, as returned by active_graph"}"#
+
+/// One row per tool: name, kind, description, and its input schema fields.
+@derive(std.Show)
+struct ToolSpec {
+    name: str
+    write: bool
+    description: str
+    fields: str
+    required: str
+}
+
+fn tool_specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec { name: "active_graph", write: false,
+            description: "Return the name and URL identity of the Logseq graph that is currently open.",
+            fields: "", required: "" },
+        ToolSpec { name: "get_page", write: false,
+            description: "Look up a page by title or UUID. Returns the page entity including its parent.",
+            fields: r#""page":{"type":"string","description":"Page title or UUID"}"#, required: r#""graph","page""# },
+        ToolSpec { name: "get_page_blocks", write: false,
+            description: "Return the block tree of a page by title or UUID.",
+            fields: r#""page":{"type":"string","description":"Page title or UUID"}"#, required: r#""graph","page""# },
+        ToolSpec { name: "get_block", write: false,
+            description: "Return one block by UUID, without its children.",
+            fields: r#""uuid":{"type":"string","description":"Block UUID"}"#, required: r#""graph","uuid""# },
+        ToolSpec { name: "search", write: false,
+            description: "Search the active graph for matching pages and blocks.",
+            fields: r#""query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}"#,
+            required: r#""graph","query""# },
+        ToolSpec { name: "append_note", write: true,
+            description: "Append and verify a note on an existing page. Reuse its UUID for retries.",
+            fields: r#""page_uuid":{"type":"string"},"note_uuid":{"type":"string"},"text":{"type":"string"}"#,
+            required: r#""graph","page_uuid","note_uuid","text""# },
+        ToolSpec { name: "append_block", write: true,
+            description: "Append a block to an existing page and verify its UUID, content and parent.",
+            fields: r#""page":{"type":"string"},"uuid":{"type":"string"},"content":{"type":"string"}"#,
+            required: r#""graph","page","uuid","content""# },
+        ToolSpec { name: "prepend_block", write: true,
+            description: "Prepend a block to an existing page and verify its UUID, content and parent.",
+            fields: r#""page":{"type":"string"},"uuid":{"type":"string"},"content":{"type":"string"}"#,
+            required: r#""graph","page","uuid","content""# },
+        ToolSpec { name: "insert_block", write: true,
+            description: "Insert a block next to a target block, or as its child, and verify it by UUID and content.",
+            fields: r#""target_uuid":{"type":"string"},"uuid":{"type":"string","description":"UUID for the new block"},"content":{"type":"string"},"sibling":{"type":"boolean","description":"Insert beside the target rather than as its child"},"before":{"type":"boolean","description":"Insert before rather than after"}"#,
+            required: r#""graph","target_uuid","uuid","content""# },
+        ToolSpec { name: "update_block", write: true,
+            description: "Replace the content of a block and verify the new content.",
+            fields: r#""uuid":{"type":"string"},"content":{"type":"string"}"#, required: r#""graph","uuid","content""# },
+        ToolSpec { name: "delete_block", write: true,
+            description: "Delete a block and verify that it no longer exists.",
+            fields: r#""uuid":{"type":"string"}"#, required: r#""graph","uuid""# },
+        ToolSpec { name: "create_page", write: true,
+            description: "Create a page with a UUID you supply. With `parent`, it is created as a sub-page of that page. Without it, the page is top-level.",
+            fields: r#""title":{"type":"string"},"uuid":{"type":"string","description":"UUID for the new page"},"parent":{"type":"string","description":"Parent page title or UUID"}"#,
+            required: r#""graph","title","uuid""# },
+        ToolSpec { name: "move_page", write: true,
+            description: "Move a page under another page and verify the new parent.",
+            fields: r#""source_uuid":{"type":"string","description":"UUID of the page to move"},"target_uuid":{"type":"string","description":"UUID of the new parent page"}"#,
+            required: r#""graph","source_uuid","target_uuid""# },
+        ToolSpec { name: "move_block", write: true,
+            description: "Move an ordinary block below a target block or page and verify its new parent.",
+            fields: r#""source_uuid":{"type":"string"},"target_uuid":{"type":"string"}"#,
+            required: r#""graph","source_uuid","target_uuid""# },
+        ToolSpec { name: "rename_page", write: true,
+            description: "Rename a page and verify it resolves under the new title.",
+            fields: r#""identity":{"type":"string","description":"Page title or UUID"},"title":{"type":"string","description":"New title"}"#,
+            required: r#""graph","identity","title""# },
+        ToolSpec { name: "delete_page", write: true,
+            description: "Delete a page and verify that it no longer exists.",
+            fields: r#""identity":{"type":"string","description":"Page UUID"}"#, required: r#""graph","identity""# },
+        ToolSpec { name: "add_tag", write: true,
+            description: "Add a tag to a page or block and verify it is present.",
+            fields: r#""identity":{"type":"string","description":"Page title, page UUID, or block UUID"},"tag":{"type":"string"}"#,
+            required: r#""graph","identity","tag""# },
+        ToolSpec { name: "remove_tag", write: true,
+            description: "Remove a tag from a page or block and verify it is gone.",
+            fields: r#""identity":{"type":"string"},"tag":{"type":"string"}"#, required: r#""graph","identity","tag""# },
+        ToolSpec { name: "set_property", write: true,
+            description: "Set a property on a page or block using the property's Logseq value type, then verify it.",
+            fields: r#""identity":{"type":"string"},"key":{"type":"string"},"value":{}"#,
+            required: r#""graph","identity","key","value""# },
+        ToolSpec { name: "remove_property", write: true,
+            description: "Remove a property from a page or block and verify it is gone.",
+            fields: r#""identity":{"type":"string"},"key":{"type":"string"}"#, required: r#""graph","identity","key""# },
+    ]
+}
+
+fn spec_schema(spec: ToolSpec) -> str {
+    if spec.fields == "" { return r#"{"type":"object","additionalProperties":false}"# }
+    let required = spec.required.replace("\"graph\",", "")
+    "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{$GRAPH_FIELD,${spec.fields}},\"required\":[\"graph\",${required}]}"
+}
+
+fn tool_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let specs = tool_specs()
+    let tools = Vec.new<mcp.Tool>()
+    for spec in specs {
+        let schema = mcp.Schema.parse(spec_schema(spec))?
+        let name = spec.name.clone()
+        let description = spec.description.clone()
+        tools.push(mcp.Tool.new(move name, move description, move schema))
+    }
+    mcp.Catalog.new(tools: move tools)?
+}
+
+fn listener_address(host: str, allow_plain_http: bool) -> u32 fails { ApiError } {
+    let ip = try { std.sys.Ipv4Addr.parse(host)? } catch {
+        std.Malformed { .. } => fail ApiError { message: "LOGSEQ_MCP_HOST must be an IPv4 address" }
+    }
+    let bits = ip.bits()
+    if (bits >> 24) != 127 && !allow_plain_http {
+        fail ApiError { message: "Non-loopback HTTP requires LOGSEQ_MCP_ALLOW_PLAINTEXT=1" }
+    }
+    bits
+}
+
+fn env_port(name: str, default_port: u16) -> u16 needs { std.sys.Env } fails { ApiError } {
+    let .Some(value) = std.sys.Env.var(name) else { return default_port }
+    let port = try { std.json.decode<u16>(value)? } catch {
+        std.json.Bad { .. } => fail ApiError { message: "$name must be a numeric TCP port" }
+    }
+    if port == 0 { fail ApiError { message: "$name must be nonzero" } }
+    port
+}
+
+pub fn main() -> u8 {
+    // The endpoint below is fixed to IPv4 loopback; ClientFetch does not follow redirects.
+    let loopback = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(loopback) } {
+        let token = std.sys.Env.var("LOGSEQ_TOKEN") ?? ""
+        if token == "" {
+            std.sys.Stdio.eprintln("logseq-mcp: LOGSEQ_TOKEN is required")
+            return 1
+        }
+        let mcp_token = std.sys.Env.var("LOGSEQ_MCP_TOKEN") ?? ""
+        if mcp_token == "" || mcp_token == token {
+            std.sys.Stdio.eprintln("logseq-mcp: LOGSEQ_MCP_TOKEN is required and must differ from LOGSEQ_TOKEN")
+            return 1
+        }
+        try {
+            let port = env_port("LOGSEQ_PORT", 12315)?
+            let listen_port = env_port("LOGSEQ_MCP_PORT", 12316)?
+            let host = std.sys.Env.var("LOGSEQ_MCP_HOST") ?? "127.0.0.1"
+            let addr = listener_address(host, std.sys.Env.var("LOGSEQ_MCP_ALLOW_PLAINTEXT") == .Some("1"))?
+            if port == listen_port {
+                fail ApiError { message: "The desktop API and MCP ports must differ" }
+            }
+            let api = Desktop { endpoint: "http://127.0.0.1:$port/api", token: move token }
+            let catalog = tool_catalog()?
+            provide { McpHttp(api, mcp_token, catalog) } {
+                let listener = http.listen_on(addr, listen_port)?
+                defer std.sys.Net.close_quiet(move listener)
+                let signals = std.sys.Signals.open([.Int, .Term])?
+                defer { signals.close() ?? () }
+                http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+            }
+            0
+        } catch {
+            ApiError { message } => { std.sys.Stdio.eprintln("logseq-mcp: $message"); 1 }
+            _ => { std.sys.Stdio.eprintln("logseq-mcp: HTTP server could not run"); 1 }
+        }
+    }
+}

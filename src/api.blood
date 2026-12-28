@@ -1,0 +1,135 @@
+namespace logseq_mcp
+
+struct Desktop {
+    endpoint: str
+    token: str
+}
+
+struct ApiError {
+    message: str
+}
+
+@derive(std.Json)
+struct Graph {
+    name: str
+    url: str
+}
+
+fn Desktop.request(api: Desktop, method: str, args: str) -> std.json.Doc from {}
+    needs { http.Client } fails { ApiError }
+{
+    let method_json = std.json.encode(method)
+    let body = "{ \"method\": $method_json, \"args\": $args }"
+    let request = http.ClientRequest.post(api.endpoint)
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { total_ms: 5_000 })
+        .with_max_response_bytes(512 * 1024)
+    let authorized = match try request.with_bearer(api.token) {
+        .Ok(value) => move value,
+        .Err(_) => fail ApiError { message: "Invalid Logseq authorization header" }
+    }
+    let response = match try http.Client.execute(authorized) {
+        .Ok(value) => move value,
+        .Err(_) => fail ApiError { message: "$method desktop API request failed" }
+    }
+    if !response.is_ok() {
+        fail ApiError { message: "$method returned HTTP ${response.status}" }
+    }
+    try {
+        let doc = std.json.Doc.new()
+        std.json.Doc.parse_bytes_into(mut doc, response.bytes())?
+        move doc
+    } catch {
+        std.json.Bad { .. } => fail ApiError { message: "$method did not return valid JSON" }
+    }
+}
+
+fn Desktop.graph(api: Desktop) -> Graph needs { http.Client } fails { ApiError } {
+    let doc = api.request("logseq.App.getCurrentGraph", "[]")?
+    let graph = try { doc.decode<Graph>()? } catch {
+        std.json.Bad { .. } => fail ApiError { message: "Logseq did not return an active graph" }
+    }
+    if graph.url == "" || graph.name == "" {
+        fail ApiError { message: "Logseq did not return an active graph identity" }
+    }
+    move graph
+}
+
+fn Desktop.require_graph(api: Desktop, expected: str) needs { http.Client } fails { ApiError } {
+    let graph = api.graph()?
+    if expected == "" || graph.url != expected {
+        fail ApiError { message: "Active Logseq graph does not match the requested graph" }
+    }
+}
+
+/// Looks up a page by title or UUID and returns its entity.
+fn Desktop.page(api: Desktop, identity: str) -> std.json.Value needs { http.Client } fails { ApiError } {
+    if identity == "" {
+        fail ApiError { message: "Page title or UUID is required" }
+    }
+    let arg = std.json.encode(identity)
+    let doc = api.request("logseq.DB.getPage", "[$arg]")?
+    if doc.root().is_null() {
+        fail ApiError { message: "Logseq page not found" }
+    }
+    if string_field(doc.root(), "name") is .None {
+        fail ApiError { message: "Logseq did not return a page entity" }
+    }
+    doc.root().to_value()
+}
+
+/// Optional accessors over an owned JSON value; a missing key reads as `None`.
+fn field(value: std.json.Value, key: str) -> Option<str> {
+    if value.get_view(key) is .Some(found) { found.as_str() } else { .None }
+}
+
+fn number(value: std.json.Value, key: str) -> Option<u64> {
+    if value.get_view(key) is .Some(found) { found.as_u64() } else { .None }
+}
+
+/// The entity id of `value`'s parent, when it has one.
+fn parent_entity_id(value: std.json.Value) -> Option<u64> {
+    if value.get_view("parent") is .Some(parent) { number(parent, "id") } else { .None }
+}
+
+fn has(value: std.json.Value, key: str) -> bool {
+    value.get_view(key) is .Some(_)
+}
+
+/// Reads one block by UUID, optionally with its children.
+fn Desktop.block(api: Desktop, uuid: str, children: bool) -> std.json.Value needs { http.Client } fails { ApiError } {
+    let arg = std.json.encode(uuid)
+    let opts = if children { ",{\"includeChildren\":true}" } else { "" }
+    let doc = api.request("logseq.Editor.getBlock", "[$arg$opts]")?
+    if doc.root().is_null() {
+        fail ApiError { message: "Logseq block not found" }
+    }
+    doc.root().to_value()
+}
+
+fn string_field(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(field) { field.as_str() } else { .None }
+}
+
+fn number_field(node: std.json.DocNode, key: str) -> Option<u64> {
+    if node.get(key) is .Some(field) { field.as_u64() } else { .None }
+}
+
+fn is_uuid(value: str) -> bool {
+    if value.len() != 36 { return false }
+    for i in 0..36 {
+        let b = value.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { return false }
+        } else if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+    }
+    true
+}
+
+fn require_uuid(value: str, label: str) fails { ApiError } {
+    if !is_uuid(value) {
+        fail ApiError { message: "$label must be a lowercase UUID" }
+    }
+}

@@ -1,0 +1,65 @@
+namespace logseq_mcp
+
+fn reserve_test_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+fn wait_for_discovery(request: http.ClientRequest) -> str
+    needs { http.Client, std.sys.Clock } fails { http.ClientError }
+{
+    // The listener may not be ready on the first attempt after spawning.
+    for attempt in 0..40 {
+        if (try http.Client.execute(request)) is .Ok(response) {
+            return response.filter_status_ok()?.text()?
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    http.Client.execute(request)?.filter_status_ok()?.text()?
+}
+
+fn discover_compiled_binary() -> str
+    needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, http.InvalidHeader, http.ClientError }
+{
+    let port = reserve_test_port()?
+    // Discovery never accesses the desktop API. Replace the entire child environment.
+    let desktop_port = if port == 1 { 2u16 } else { 1u16 }
+    let token = "compiled-binary-fixture-$port"
+    let request = http.ClientRequest.post("http://127.0.0.1:$port/mcp")
+        .with_json_body("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{$MODERN_META}}")
+        .with_timeout(http.ClientTimeout { total_ms: 200 })
+        .with_header("accept", "application/json, text/event-stream")?
+        .with_header("mcp-protocol-version", MCP_VERSION)?
+        .with_header("mcp-method", "server/discover")?
+        .with_bearer(token)?
+
+    let cmd = std.sys.command("./build/logseq-mcp")
+    cmd.env = .Some(["LOGSEQ_TOKEN=unused-fixture", "LOGSEQ_MCP_TOKEN=$token",
+                     "LOGSEQ_PORT=$desktop_port", "LOGSEQ_MCP_PORT=$port"])
+    let child = std.sys.spawn_stdin(cmd)?
+    defer child.abort()
+    wait_for_discovery(request)?
+}
+
+test "compiled binary advertises the modern protocol and the requested release version" {
+    let loopback = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let (body, version) = provide { std.sys.Host, http.DnsLookup, http.ClientFetch(loopback) } {
+        (discover_compiled_binary()?, std.sys.Env.var("LOGSEQ_MCP_EXPECTED_VERSION"))
+    }
+    let doc = std.json.Doc.parse(body)?
+    assert number_field(doc.root(), "id") == .Some(1u64)
+    let .Some(result) = doc.root().get("result") else { assert false; return }
+    assert string_field(result, "resultType") == .Some("complete")
+    let .Some(versions) = result.get("supportedVersions") else { assert false; return }
+    assert std.json.encode(versions.to_value()) == "[\"$MCP_VERSION\"]"
+    let .Some(meta) = result.get("_meta") else { assert false; return }
+    let .Some(server) = meta.get("io.modelcontextprotocol/serverInfo") else { assert false; return }
+    assert string_field(server, "name") == .Some("logseq-mcp")
+    let .Some(reported) = string_field(server, "version") else { assert false; return }
+    assert reported != ""
+    if version is .Some(expected) {
+        std.r#test.assert_eq_str("Release tag version must match the server version", reported, expected)
+    }
+}

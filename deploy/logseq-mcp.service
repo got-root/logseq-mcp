@@ -1,0 +1,17 @@
+[Unit]
+Description=Local Logseq MCP server
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/logseq-mcp
+EnvironmentFile=%E/logseq-mcp/server.env
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=10s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+UMask=0077
+
+[Install]
+WantedBy=default.target

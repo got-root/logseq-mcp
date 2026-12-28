@@ -1,0 +1,568 @@
+namespace logseq_mcp
+
+const FIXTURE_TOKEN: str = "fixture-token"
+const MCP_FIXTURE_TOKEN: str = "fixture-client-token"
+const FIXTURE_GRAPH: str = "fixture://scratch"
+const FIXTURE_PAGE: str = "f013992c-f588-4be9-a4ca-4a675d6c13ac"
+const FIXTURE_NOTE: str = "95faf5d4-f1a6-48ab-82e8-aea58b96df36"
+const FIXTURE_TEXT: str = "A \"quoted\" note\nwith Unicode: 日本語"
+const GRAPH_REPLY: str = r#"{"name":"Scratch","url":"fixture://scratch"}"#
+const OTHER_GRAPH_REPLY: str = r#"{"name":"Other","url":"fixture://other"}"#
+const PAGE_REPLY: str = r#"{"id":42,"uuid":"f013992c-f588-4be9-a4ca-4a675d6c13ac","name":"meeting"}"#
+
+struct FixtureStep {
+    method: str
+    args: str
+    reply: str
+    status: u16 = 200
+}
+
+struct FixtureState {
+    steps: Vec<FixtureStep>
+    consumed: u64 = 0
+    mismatch: str = ""
+}
+
+fn same_json(actual: std.json.DocNode, expected: std.json.DocNode) -> bool {
+    if actual.kind() != expected.kind() { return false }
+    if expected.is_object() {
+        if actual.len() != expected.len() { return false }
+        let fields = expected.fields()
+        while fields.next(expected) is .Some(field) {
+            let .Some(value) = actual.get(field.key_str()) else { return false }
+            if !same_json(value, field.value) { return false }
+        }
+        return true
+    }
+    if expected.is_array() {
+        if actual.len() != expected.len() { return false }
+        for index in 0..expected.len() {
+            let .Some(got) = actual.at(index) else { return false }
+            let .Some(want) = expected.at(index) else { return false }
+            if !same_json(got, want) { return false }
+        }
+        return true
+    }
+    actual.to_value() == expected.to_value()
+}
+
+fn matching_args(actual: std.json.DocNode, expected: str) -> bool {
+    try { same_json(actual, std.json.Doc.parse(expected)?.root()) } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+test "fixture JSON comparison ignores object order but preserves array order and value types" {
+    let args = std.json.Doc.parse(r#"[{"name":"probe","tags":[1,2],"options":{"enabled":true,"count":1}}]"#)?
+    assert matching_args(args.root(), r#"[{"options":{"count":1,"enabled":true},"tags":[1,2],"name":"probe"}]"#)
+    assert !matching_args(args.root(), r#"[{"name":"probe","tags":[2,1],"options":{"enabled":true,"count":1}}]"#)
+    assert !matching_args(args.root(), r#"[{"name":"probe","tags":[1,2],"options":{"enabled":"true","count":1}}]"#)
+    assert !matching_args(args.root(), r#"[{"name":"probe","tags":[1,2],"options":{"enabled":true}}]"#)
+}
+
+layer LogseqFixture(state: std.sync.Shared<std.sync.Mutex<FixtureState>>): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        builder.add(.Post, "/api", 0)?
+    }
+
+    fn handle(mut request: http.Request) -> http.Response {
+        if http.unmatched_response(request) is .Some(answer) { return answer }
+        let doc = try { std.json.Doc.parse_bytes(request.body_bytes())? } catch {
+            std.json.Bad { .. } => return http.Response.text(400, "invalid fixture request")
+        }
+        let method = string_field(doc.root(), "method")
+        let authorized = request.bearer() == .Some(FIXTURE_TOKEN)
+        let json_content = request.header("content-type") == .Some("application/json")
+        let args = doc.root().get("args")
+        std.sync.Shared.with_mutex(state, { mut script =>
+            if script.mismatch != "" { return http.Response.text(400, "fixture already diverged") }
+            let index = script.consumed + 1
+            let got_method = method ?? "<missing method>"
+            let got_args = if args is .Some(value) { std.json.encode(value.to_value()) } else { "<missing args>" }
+            if script.consumed < script.steps.len() {
+                let step = script.steps[script.consumed]
+                if authorized && json_content && got_method == step.method
+                    && args is .Some(value) && matching_args(value, step.args)
+                {
+                    let response = http.Response.text(step.status, step.reply.clone())
+                    script.consumed += 1
+                    return response
+                }
+                script.mismatch = "Desktop step $index: expected ${step.method} ${step.args}; got $got_method $got_args (fixture bearer matched: $authorized; JSON content type: $json_content)"
+            } else {
+                script.mismatch = "Unexpected desktop call at step $index: $got_method $got_args after the script ended"
+            }
+            http.Response.text(400, "unexpected fixture request")
+        })
+    }
+}
+
+fn graph_step(reply: str = GRAPH_REPLY) -> FixtureStep {
+    FixtureStep { method: "logseq.App.getCurrentGraph", args: "[]", reply: reply.clone() }
+}
+
+fn page_step(value: str, reply: str = PAGE_REPLY) -> FixtureStep {
+    FixtureStep { method: "logseq.DB.getPage", args: "[${std.json.encode(value)}]", reply: reply.clone() }
+}
+
+fn note_step(reply: str = "null") -> FixtureStep {
+    FixtureStep { method: "logseq.DB.getBlock", args: "[${std.json.encode(FIXTURE_NOTE)}]", reply: reply.clone() }
+}
+
+fn append_step(status: u16 = 200) -> FixtureStep {
+    let args = "[${std.json.encode(FIXTURE_PAGE)},${std.json.encode(FIXTURE_TEXT)},{\"customUUID\":${std.json.encode(FIXTURE_NOTE)}}]"
+    FixtureStep { method: "logseq.Editor.appendBlockInPage", args: move args, reply: "null", status }
+}
+
+fn note_fixture(parent: u64) -> str {
+    "{\"uuid\":${std.json.encode(FIXTURE_NOTE)},\"content\":${std.json.encode(FIXTURE_TEXT)},\"parent\":{\"id\":$parent}}"
+}
+
+fn append_arguments(graph: str = FIXTURE_GRAPH, page: str = FIXTURE_PAGE, text: str = FIXTURE_TEXT) -> str {
+    std.json.encode(AppendArgs {
+        graph: graph.clone(), page_uuid: page.clone(), note_uuid: FIXTURE_NOTE, text: text.clone()
+    })
+}
+
+struct McpProbe {
+    method: str
+    name: str = ""
+    json: str
+}
+
+const MODERN_META: str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#
+const MCP_HEADERS: str = "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nAuthorization: Bearer $MCP_FIXTURE_TOKEN\r\n"
+
+fn tool_call(id: u64, name: str, args: str) -> McpProbe {
+    McpProbe {
+        method: "tools/call",
+        name: name.clone(),
+        json: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(name)},\"arguments\":$args,$MODERN_META}}"
+    }
+}
+
+fn method_call(id: u64, method: str) -> McpProbe {
+    McpProbe {
+        method: method.clone(),
+        json: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${std.json.encode(method)},\"params\":{$MODERN_META}}"
+    }
+}
+
+fn mcp_post(probe: McpProbe) -> http.Response needs { http.App } {
+    let headers = "${MCP_HEADERS}Mcp-Protocol-Version: $MCP_VERSION\r\nMcp-Method: ${probe.method}\r\n"
+    if probe.name != "" { headers.push("Mcp-Name: ${probe.name}\r\n") }
+    http.call(.Post, "/mcp", headers, probe.json)
+}
+
+fn response_text(response: http.Response) -> str {
+    match response.body {
+        .Text(text) => text.clone(),
+        _ => { assert false; "" }
+    }
+}
+
+fn run_probes(port: u16, calls: Vec<McpProbe>, catalog: mcp.Catalog) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let loopback = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let api = Desktop { endpoint: "http://127.0.0.1:$port/api", token: FIXTURE_TOKEN }
+    let replies = Vec.new<str>()
+    provide { http.DnsLookup, http.ClientFetch(loopback), McpHttp(api, MCP_FIXTURE_TOKEN, catalog) } {
+        for call in calls {
+            let response = mcp_post(call)
+            assert response.status == 200
+            assert response.content_type == "application/json"
+            assert response.headers == ""
+            replies.push(response_text(response))
+        }
+    }
+    move replies
+}
+
+fn run_smoke(move steps: Vec<FixtureStep>, calls: Vec<McpProbe>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, std.r#test.Asserts }
+    fails { std.sys.IoError, mcp.Error }
+{
+    let catalog = tool_catalog()?
+    let state = std.sync.Shared.new_mutex<FixtureState>(FixtureState { steps: move steps })
+    defer state.release_mutex()
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+    defer handle.release()
+    let port = handle.port()
+    let result = scope {
+        let client = fork {
+            defer handle.shutdown()
+            run_probes(port, calls, catalog)
+        }
+        let served = provide {
+            LogseqFixture(state), http.Exchange.FromApp, http.Ticker.None,
+            http.SseHub.None, http.WorkerLane.None, http.PipeLane.None
+        } {
+            try {
+                server.run()?
+                true
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("Could not serve the Logseq fixture")
+                    false
+                }
+            }
+        }
+        let replies = client.join_ok()
+        assert served
+        move replies
+    }
+    std.sync.Shared.with_mutex(state, { fixture =>
+        if fixture.mismatch != "" { std.r#test.fail_msg(fixture.mismatch) }
+        if fixture.consumed < fixture.steps.len() {
+            let next = fixture.steps[fixture.consumed]
+            std.r#test.fail_msg("Expected desktop step ${fixture.consumed + 1} was not called: ${next.method} ${next.args}")
+        }
+    })
+    move result
+}
+
+fn assert_tool_reply(line: str, id: u64, expected: str, is_error: bool = false)
+    needs { std.r#test.Asserts } fails { std.json.Bad }
+{
+    let doc = std.json.Doc.parse(line)?
+    assert number_field(doc.root(), "id") == .Some(id)
+    let .Some(result) = doc.root().get("result") else { std.r#test.fail_msg("Missing result for request $id: $line"); return }
+    let .Some(content) = result.get("content") else { std.r#test.fail_msg("Missing content for request $id: $line"); return }
+    let .Some(first) = content.at(0) else { std.r#test.fail_msg("Empty content for request $id: $line"); return }
+    let actual = string_field(first, "text") ?? ""
+    if is_error {
+        let .Some(flag) = result.get("isError") else { assert false; return }
+        assert flag.as_bool() == .Some(true)
+        std.r#test.assert_msg(actual.contains(expected), "Request $id: expected error containing '$expected'; got '$actual'")
+    } else {
+        std.r#test.assert_msg(result.get("isError") is .None, "Request $id unexpectedly failed: $actual")
+        let matches = if (try std.json.Doc.parse(expected)) is .Ok(want) {
+            if (try std.json.Doc.parse(actual)) is .Ok(got) { same_json(got.root(), want.root()) } else { false }
+        } else { actual == expected }
+        std.r#test.assert_msg(matches, "Request $id: expected '$expected'; got '$actual'")
+    }
+}
+
+test "modern HTTP discovers and calls tools without initialization and checks the graph on page lookups" {
+    let graph_call = tool_call(3, "active_graph", "{}")
+    graph_call.name = "=?base64?YWN0aXZlX2dyYXBo?="
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [graph_step(), graph_step(), page_step("meeting"), graph_step(), graph_step(),
+         graph_step(), page_step("missing", "null")],
+        [
+            method_call(1, "server/discover"),
+            method_call(2, "tools/list"),
+            graph_call,
+            tool_call(4, "get_page", r#"{"graph":"fixture://scratch","page":"meeting"}"#),
+            tool_call(5, "get_page", r#"{"graph":"fixture://other","page":"meeting"}"#),
+            tool_call(6, "get_page", r#"{"graph":"fixture://scratch","page":"missing"}"#),
+        ]
+    )? }
+    let discovery = std.json.Doc.parse(replies[0])?
+    assert number_field(discovery.root(), "id") == .Some(1u64)
+    let .Some(discovered) = discovery.root().get("result") else { assert false; return }
+    assert string_field(discovered, "resultType") == .Some("complete")
+    let .Some(versions) = discovered.get("supportedVersions") else { assert false; return }
+    assert std.json.encode(versions.to_value()) == r#"["2026-07-28"]"#
+    let catalog = std.json.Doc.parse(replies[1])?
+    assert number_field(catalog.root(), "id") == .Some(2u64)
+    let .Some(result) = catalog.root().get("result") else { assert false; return }
+    let .Some(tools) = result.get("tools") else { assert false; return }
+    assert tools.len() == 20
+    for name in [
+        "active_graph", "get_page", "get_page_blocks", "get_block", "search",
+        "append_note", "append_block", "prepend_block", "insert_block", "update_block",
+        "delete_block", "create_page", "move_page", "move_block", "rename_page",
+        "delete_page", "add_tag", "remove_tag", "set_property", "remove_property",
+    ] {
+        let found = false
+        let entries = tools.elems()
+        while entries.next(tools) is .Some(entry) {
+            if string_field(entry, "name") == .Some(name.clone()) { found = true }
+        }
+        std.r#test.assert_msg(found, "Missing catalog entry: $name")
+    }
+    assert_tool_reply(replies[2], 3, GRAPH_REPLY)?
+    assert_tool_reply(replies[3], 4, PAGE_REPLY)?
+    assert_tool_reply(replies[4], 5, "Active Logseq graph does not match", true)?
+    assert_tool_reply(replies[5], 6, "Logseq page not found", true)?
+}
+
+fn assert_rpc_error(response: http.Response, status: u16, code: i64) fails { std.json.Bad } {
+    assert response.status == status
+    assert response.content_type == "application/json"
+    let doc = std.json.Doc.parse(response_text(response))?
+    let .Some(error) = doc.root().get("error") else { assert false; return }
+    let .Some(value) = error.get("code") else { assert false; return }
+    assert value.as_i64() == .Some(code)
+}
+
+test "HTTP enforces local client authentication and checks modern routing headers" {
+    let catalog = tool_catalog()?
+    let api = Desktop { endpoint: "http://127.0.0.1:1/api", token: FIXTURE_TOKEN }
+    let probe = method_call(1, "tools/list")
+    let headers = "${MCP_HEADERS}Mcp-Protocol-Version: $MCP_VERSION\r\nMcp-Method: tools/list\r\n"
+    provide { http.Client.Stub(.empty()), McpHttp(api, MCP_FIXTURE_TOKEN, catalog) } {
+        assert http.call(.Get, "/healthz", headers).status == 200
+        assert http.call(.Get, "/healthz").status == 401
+        assert http.call(.Get, "/mcp", headers).status == 405
+        assert http.call(.Delete, "/mcp", headers).status == 405
+        assert http.call(.Post, "/mcp", "Content-Type: application/json", probe.json).status == 401
+        assert http.call(.Post, "/mcp", "${headers}Origin: https://example.test\r\n", probe.json).status == 403
+        assert_rpc_error(http.call(.Post, "/mcp", MCP_HEADERS, probe.json), 400, -32020)?
+        let mismatch = "${MCP_HEADERS}Mcp-Protocol-Version: $MCP_VERSION\r\nMcp-Method: tools/call\r\n"
+        assert_rpc_error(http.call(.Post, "/mcp", mismatch, probe.json), 400, -32020)?
+        let call = tool_call(2, "active_graph", "{}")
+        assert_rpc_error(http.call(.Post, "/mcp", "${mismatch}Mcp-Name: get_page\r\n", call.json), 400, -32020)?
+        assert_rpc_error(http.call(.Post, "/mcp", headers, "{"), 400, -32700)?
+        let old_headers = headers.replace(MCP_VERSION, "2025-11-25")
+        let old_json = probe.json.replace(MCP_VERSION, "2025-11-25")
+        assert_rpc_error(http.call(.Post, "/mcp", old_headers, old_json), 400, -32022)?
+        assert_rpc_error(mcp_post(method_call(3, "initialize")), 404, -32601)?
+    }
+}
+
+test "HTTP tool calls reject invalid targets and a graph switch before sending an append" {
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [graph_step(), graph_step(), page_step(FIXTURE_PAGE), note_step(), graph_step(OTHER_GRAPH_REPLY)],
+        [
+            tool_call(3, "append_note", append_arguments("fixture://other")),
+            tool_call(4, "append_note", append_arguments(FIXTURE_GRAPH, "meeting")),
+            tool_call(5, "append_note", append_arguments()),
+        ]
+    )? }
+    assert_tool_reply(replies[0], 3, "Active Logseq graph does not match", true)?
+    assert_tool_reply(replies[1], 4, "Page UUID must be a lowercase UUID", true)?
+    assert_tool_reply(replies[2], 5, "Active Logseq graph does not match", true)?
+}
+
+test "HTTP tool calls verify ambiguous appends and reject conflicting retries" {
+    let saved = note_fixture(42)
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [
+            graph_step(), page_step(FIXTURE_PAGE), note_step(), graph_step(),
+            append_step(), graph_step(), note_step(), graph_step(),
+            graph_step(), page_step(FIXTURE_PAGE), note_step(), graph_step(),
+            append_step(500), graph_step(), note_step(saved), graph_step(),
+            graph_step(), page_step(FIXTURE_PAGE), note_step(saved), graph_step(),
+            graph_step(), page_step(FIXTURE_PAGE), note_step(saved),
+            graph_step(), page_step(FIXTURE_PAGE), note_step(note_fixture(43)),
+        ],
+        [
+            tool_call(3, "append_note", append_arguments()),
+            tool_call(4, "append_note", append_arguments()),
+            tool_call(5, "append_note", append_arguments()),
+            tool_call(6, "append_note", append_arguments(FIXTURE_GRAPH, FIXTURE_PAGE, "different text")),
+            tool_call(7, "append_note", append_arguments()),
+        ]
+    )? }
+    assert_tool_reply(replies[0], 3, "Append outcome could not be verified", true)?
+    assert_tool_reply(replies[1], 4, "{\"note_uuid\":\"$FIXTURE_NOTE\",\"already_present\":false}")?
+    assert_tool_reply(replies[2], 5, "{\"note_uuid\":\"$FIXTURE_NOTE\",\"already_present\":true}")?
+    assert_tool_reply(replies[3], 6, "Existing note UUID conflicts", true)?
+    assert_tool_reply(replies[4], 7, "Existing note UUID conflicts", true)?
+}
+
+test "page creation uses the verified append path and retries without another write" {
+    let created = "{\"id\":77,\"uuid\":\"$FIXTURE_NOTE\",\"name\":\"probe\",\"title\":\"Probe\",\"parentId\":42,\"parent\":{\"id\":42,\"uuid\":\"$FIXTURE_PAGE\"},\"parentUuid\":\"$FIXTURE_PAGE\"}"
+    let args = "{\"graph\":\"$FIXTURE_GRAPH\",\"title\":\"Probe\",\"uuid\":\"$FIXTURE_NOTE\",\"parent\":\"$FIXTURE_PAGE\"}"
+    let body = "[\"$FIXTURE_PAGE\",\"Probe #Page\",{\"customUUID\":\"$FIXTURE_NOTE\"}]"
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [
+            graph_step(), page_step(FIXTURE_PAGE), graph_step(), page_step(FIXTURE_NOTE, "null"), graph_step(),
+            FixtureStep { method: "logseq.Editor.appendBlockInPage", args: body.clone(), reply: "null" },
+            graph_step(), page_step(FIXTURE_NOTE, created), graph_step(),
+            graph_step(), page_step(FIXTURE_PAGE), graph_step(), page_step(FIXTURE_NOTE, created),
+            page_step(FIXTURE_NOTE, created), graph_step(),
+        ],
+        [tool_call(1, "create_page", args), tool_call(2, "create_page", args)]
+    )? }
+    assert_tool_reply(replies[0], 1, created)?
+    assert_tool_reply(replies[1], 2, created)?
+}
+
+test "page move verifies the new parent and fails on a silent no-op" {
+    let source = "{\"id\":77,\"uuid\":\"$FIXTURE_NOTE\",\"name\":\"probe\",\"title\":\"Probe\"}"
+    let moved = "{\"id\":77,\"uuid\":\"$FIXTURE_NOTE\",\"name\":\"probe\",\"title\":\"Probe\",\"parentUuid\":\"$FIXTURE_PAGE\"}"
+    let args = "{\"graph\":\"$FIXTURE_GRAPH\",\"source_uuid\":\"$FIXTURE_NOTE\",\"target_uuid\":\"$FIXTURE_PAGE\"}"
+    let move_args = "[\"$FIXTURE_NOTE\",\"$FIXTURE_PAGE\",{\"children\":true}]"
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [
+            graph_step(), page_step(FIXTURE_NOTE, source), page_step(FIXTURE_PAGE), graph_step(),
+            FixtureStep { method: "logseq.Editor.moveBlock", args: move_args.clone(), reply: "null" },
+            graph_step(), page_step(FIXTURE_NOTE, source), graph_step(),
+            graph_step(), page_step(FIXTURE_NOTE, source), page_step(FIXTURE_PAGE), graph_step(),
+            FixtureStep { method: "logseq.Editor.moveBlock", args: move_args.clone(), reply: "null" },
+            graph_step(), page_step(FIXTURE_NOTE, moved), graph_step(),
+        ],
+        [tool_call(1, "move_page", args), tool_call(2, "move_page", args)]
+    )? }
+    assert_tool_reply(replies[0], 1, "Page move did not take effect", true)?
+    assert_tool_reply(replies[1], 2, moved)?
+}
+
+test "listener defaults to loopback and requires opt-in for other IPv4 addresses" {
+    assert listener_address("127.0.0.1", false)? == 0x7f000001
+    assert listener_address("127.0.0.2", false)? == 0x7f000002
+    assert listener_address("0.0.0.0", true)? == 0
+    assert (try listener_address("0.0.0.0", false)) is .Err(_)
+    assert (try listener_address("localhost", true)) is .Err(_)
+}
+
+fn desktop_step(method: str, args: str, reply: str = "null", status: u16 = 200) -> FixtureStep {
+    FixtureStep { method: method.clone(), args: args.clone(), reply: reply.clone(), status }
+}
+
+test "page tree and search return data only for the requested graph" {
+    let tree = r#"[{"content":"Example"}]"#
+    let search = r#"{"blocks":[{"title":"Example"}],"hasMore?":false}"#
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [
+            graph_step(), page_step("meeting"), graph_step(),
+            desktop_step("logseq.Editor.getPageBlocksTree", "[\"$FIXTURE_PAGE\"]", tree), graph_step(),
+            graph_step(), desktop_step("logseq.App.search", r#"["Example",{"limit":5}]"#, search), graph_step(),
+        ],
+        [
+            tool_call(1, "get_page_blocks", r#"{"graph":"fixture://scratch","page":"meeting"}"#),
+            tool_call(2, "search", r#"{"graph":"fixture://scratch","query":"Example","limit":5}"#),
+        ]
+    )? }
+    assert_tool_reply(replies[0], 1, tree)?
+    assert_tool_reply(replies[1], 2, search)?
+}
+
+test "block insertion, update, move and deletion verify the entity and never treat a read error as deletion" {
+    let target = "{\"id\":42,\"uuid\":\"$FIXTURE_PAGE\",\"content\":\"Target\",\"parent\":{\"id\":23}}"
+    let first = "{\"id\":77,\"uuid\":\"$FIXTURE_NOTE\",\"content\":\"Initial\",\"parent\":{\"id\":23}}"
+    let second = "{\"id\":77,\"uuid\":\"$FIXTURE_NOTE\",\"content\":\"Changed\",\"parent\":{\"id\":23}}"
+    let moved = "{\"id\":77,\"uuid\":\"$FIXTURE_NOTE\",\"content\":\"Changed\",\"parent\":{\"id\":42}}"
+    let key = "[\"$FIXTURE_NOTE\"]"
+    let target_key = "[\"$FIXTURE_PAGE\"]"
+    let block_args = "{\"graph\":\"$FIXTURE_GRAPH\",\"uuid\":\"$FIXTURE_NOTE\"}"
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [
+            graph_step(), desktop_step("logseq.Editor.getBlock", target_key, target), graph_step(),
+            graph_step(), desktop_step("logseq.Editor.getBlock", target_key, target),
+            desktop_step("logseq.Editor.getBlock", key), graph_step(),
+            desktop_step("logseq.Editor.insertBlock",
+                "[\"$FIXTURE_PAGE\",\"Initial\",{\"customUUID\":\"$FIXTURE_NOTE\",\"sibling\":true,\"before\":false}]"),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key, first), graph_step(),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key, first), graph_step(),
+            desktop_step("logseq.Editor.updateBlock", "[\"$FIXTURE_NOTE\",\"Changed\"]"),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key, second), graph_step(),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key, second),
+            desktop_step("logseq.Editor.getBlock", target_key, target), graph_step(),
+            desktop_step("logseq.Editor.moveBlock", "[\"$FIXTURE_NOTE\",\"$FIXTURE_PAGE\",{\"children\":true}]"),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key, moved), graph_step(),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key, moved), graph_step(),
+            desktop_step("logseq.Editor.removeBlock", key),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key, "null", 503),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key, moved), graph_step(),
+            desktop_step("logseq.Editor.removeBlock", key),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key), graph_step(),
+        ],
+        [
+            tool_call(1, "get_block", "{\"graph\":\"$FIXTURE_GRAPH\",\"uuid\":\"$FIXTURE_PAGE\"}"),
+            tool_call(2, "insert_block", "{\"graph\":\"$FIXTURE_GRAPH\",\"target_uuid\":\"$FIXTURE_PAGE\",\"uuid\":\"$FIXTURE_NOTE\",\"content\":\"Initial\",\"sibling\":true}"),
+            tool_call(3, "update_block", "{\"graph\":\"$FIXTURE_GRAPH\",\"uuid\":\"$FIXTURE_NOTE\",\"content\":\"Changed\"}"),
+            tool_call(4, "move_block", "{\"graph\":\"$FIXTURE_GRAPH\",\"source_uuid\":\"$FIXTURE_NOTE\",\"target_uuid\":\"$FIXTURE_PAGE\"}"),
+            tool_call(5, "delete_block", block_args),
+            tool_call(6, "delete_block", block_args),
+        ]
+    )? }
+    assert_tool_reply(replies[0], 1, target)?
+    assert_tool_reply(replies[1], 2, "{\"uuid\":\"$FIXTURE_NOTE\",\"parent_id\":23,\"page_uuid\":null,\"content\":\"Initial\"}")?
+    assert_tool_reply(replies[2], 3, "{\"uuid\":\"$FIXTURE_NOTE\",\"parent_id\":23,\"page_uuid\":null,\"content\":\"Changed\"}")?
+    assert_tool_reply(replies[3], 4, "{\"uuid\":\"$FIXTURE_NOTE\",\"parent_id\":42,\"page_uuid\":null,\"content\":\"Changed\"}")?
+    assert_tool_reply(replies[4], 5, "logseq.Editor.getBlock returned HTTP 503", true)?
+    assert_tool_reply(replies[5], 6, "Block deleted")?
+}
+
+test "page creation, rename and delete use UUIDs and verify read-back" {
+    let created = "{\"id\":77,\"uuid\":\"$FIXTURE_NOTE\",\"name\":\"probe\",\"title\":\"Probe\"}"
+    let renamed = "{\"id\":77,\"uuid\":\"$FIXTURE_NOTE\",\"name\":\"renamed\",\"title\":\"Renamed\"}"
+    let recycled_page = "{\"id\":77,\"uuid\":\"$FIXTURE_NOTE\",\"name\":\"renamed\",\"title\":\"Renamed\",\":logseq.property/deleted-at\":1798473791015,\"parent\":{\"title\":\"Recycle\"}}"
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [
+            graph_step(), page_step("Probe", "null"), graph_step(),
+            desktop_step("logseq.Editor.createPage", "[\"Probe\",null,{\"customUUID\":\"$FIXTURE_NOTE\",\"redirect\":false}]"),
+            graph_step(), page_step(FIXTURE_NOTE, created), graph_step(),
+            graph_step(), page_step(FIXTURE_NOTE, created), graph_step(),
+            desktop_step("logseq.Editor.renamePage", "[\"$FIXTURE_NOTE\",\"Renamed\"]"),
+            graph_step(), page_step("Renamed", renamed), graph_step(),
+            graph_step(), page_step(FIXTURE_NOTE, renamed), graph_step(),
+            desktop_step("logseq.Editor.deletePage", "[\"$FIXTURE_NOTE\"]"),
+            graph_step(), page_step(FIXTURE_NOTE, recycled_page), graph_step(),
+        ],
+        [
+            tool_call(1, "create_page", "{\"graph\":\"$FIXTURE_GRAPH\",\"title\":\"Probe\",\"uuid\":\"$FIXTURE_NOTE\"}"),
+            tool_call(2, "rename_page", "{\"graph\":\"$FIXTURE_GRAPH\",\"identity\":\"$FIXTURE_NOTE\",\"title\":\"Renamed\"}"),
+            tool_call(3, "delete_page", "{\"graph\":\"$FIXTURE_GRAPH\",\"identity\":\"$FIXTURE_NOTE\"}"),
+        ]
+    )? }
+    assert_tool_reply(replies[0], 1, created)?
+    assert_tool_reply(replies[1], 2, renamed)?
+    assert_tool_reply(replies[2], 3, "Page moved to Recycle")?
+}
+
+test "append and prepend send their respective desktop operations" {
+    let content = "{\"uuid\":\"$FIXTURE_NOTE\",\"content\":\"Example\",\"parent\":{\"id\":42}}"
+    let key = "[\"$FIXTURE_NOTE\"]"
+    let write_args = "[\"$FIXTURE_PAGE\",\"Example\",{\"customUUID\":\"$FIXTURE_NOTE\"}]"
+    let args = "{\"graph\":\"$FIXTURE_GRAPH\",\"page\":\"$FIXTURE_PAGE\",\"uuid\":\"$FIXTURE_NOTE\",\"content\":\"Example\"}"
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [
+            graph_step(), page_step(FIXTURE_PAGE), graph_step(), desktop_step("logseq.Editor.getBlock", key),
+            graph_step(), desktop_step("logseq.Editor.appendBlockInPage", write_args),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key, content), graph_step(),
+            graph_step(), page_step(FIXTURE_PAGE), graph_step(), desktop_step("logseq.Editor.getBlock", key),
+            graph_step(), desktop_step("logseq.Editor.prependBlockInPage", write_args),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key, content), graph_step(),
+        ],
+        [tool_call(1, "append_block", args), tool_call(2, "prepend_block", args)]
+    )? }
+    let receipt = "{\"uuid\":\"$FIXTURE_NOTE\",\"parent_id\":42,\"page_uuid\":null,\"content\":\"Example\"}"
+    assert_tool_reply(replies[0], 1, receipt)?
+    assert_tool_reply(replies[1], 2, receipt)?
+}
+
+test "tag and property mutations verify membership and preserve the value type" {
+    let key = "[\"$FIXTURE_NOTE\"]"
+    let tag_key = "[\"$FIXTURE_NOTE\",4]"
+    let property_key = "[\"$FIXTURE_NOTE\",\"user.property/count\"]"
+    let entity = "{\"uuid\":\"$FIXTURE_NOTE\",\"tags\":[]}"
+    let tagged = "{\"uuid\":\"$FIXTURE_NOTE\",\"tags\":[4]}"
+    let tag_args = "{\"graph\":\"$FIXTURE_GRAPH\",\"identity\":\"$FIXTURE_NOTE\",\"tag\":\"Example\"}"
+    let property_args = "\"graph\":\"$FIXTURE_GRAPH\",\"identity\":\"$FIXTURE_NOTE\",\"key\":\"user.property/count\""
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [
+            graph_step(), desktop_step("logseq.DB.getTag", r#"["Example"]"#, r#"{"id":4}"#),
+            desktop_step("logseq.Editor.getBlock", key, entity),
+            desktop_step("logseq.Editor.getBlock", key, entity), graph_step(),
+            desktop_step("logseq.DB.addBlockTag", tag_key),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key, tagged), graph_step(),
+            graph_step(), desktop_step("logseq.DB.getTag", r#"["Example"]"#, r#"{"id":4}"#),
+            desktop_step("logseq.Editor.getBlock", key, tagged),
+            desktop_step("logseq.Editor.getBlock", key, tagged), graph_step(),
+            desktop_step("logseq.DB.removeBlockTag", tag_key),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key, entity), graph_step(),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key, entity), graph_step(),
+            desktop_step("logseq.Editor.upsertBlockProperty", "[\"$FIXTURE_NOTE\",\"user.property/count\",7,null]"),
+            graph_step(), desktop_step("logseq.Editor.getBlockProperty", property_key, "7"), graph_step(),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key, entity), graph_step(),
+            desktop_step("logseq.Editor.removeBlockProperty", property_key),
+            graph_step(), desktop_step("logseq.Editor.getBlock", key, entity),
+            desktop_step("logseq.Editor.getBlockProperty", property_key), graph_step(),
+        ],
+        [
+            tool_call(1, "add_tag", tag_args), tool_call(2, "remove_tag", tag_args),
+            tool_call(3, "set_property", "{$property_args,\"value\":7}"),
+            tool_call(4, "remove_property", "{$property_args}"),
+        ]
+    )? }
+    assert_tool_reply(replies[0], 1, "Tag added and verified")?
+    assert_tool_reply(replies[1], 2, "Tag removed and verified")?
+    assert_tool_reply(replies[2], 3, "Property set and verified")?
+    assert_tool_reply(replies[3], 4, "Property removed and verified")?
+}

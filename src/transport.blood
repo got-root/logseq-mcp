@@ -1,0 +1,155 @@
+namespace logseq_mcp
+
+const MCP_VERSION: str = "2026-07-28"
+const MCP_VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+
+layer McpHttp(api: Desktop, token: str, catalog: mcp.Catalog): http.App needs { http.Client } {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        builder.add(.Post, "/mcp", 0)?
+        builder.add(.Get, "/healthz", 1)?
+    }
+
+    fn handle(mut request: http.Request) -> http.Response {
+        // The service accepts native clients, not browser origins.
+        if request.header("origin") is .Some(_) { return http.Response.status(403) }
+        if http.unmatched_response(request) is .Some(answer) { return answer }
+        if request.bearer() != .Some(token.clone()) {
+            return http.Response.status(401).with_header("WWW-Authenticate", "Bearer")
+        }
+        if request.route_id() == 1 { return http.Response.ok("ok\n") }
+        respond(api, catalog, request)
+    }
+}
+
+fn rpc_error(status: u16, code: i64, message: str, id_member: str = "", details: str = "") -> http.Response {
+    let msg = std.json.encode(message)
+    json_response(status, "{\"jsonrpc\":\"2.0\"$id_member,\"error\":{\"code\":$code,\"message\":$msg$details}}")
+}
+
+fn json_response(status: u16, move json: str) -> http.Response {
+    http.Response { status, content_type: "application/json", headers: "", body: .Text(move json) }
+}
+
+fn request_id_member(root: std.json.DocNode) -> str {
+    if root.get("id") is .Some(id) && (id.is_str() || id.as_i64() is .Some(_)) {
+        ",\"id\":${std.json.encode(id.to_value())}"
+    } else { "" }
+}
+
+fn decoded_name(value: str) -> Option<str> {
+    if value.starts_with("=?base64?") && value.ends_with("?=") {
+        let bytes = std.bytes.of_str(value)
+        let data = bytes.view_of()
+        try {
+            let name = std.enc.base64_decode_vec(data[9..data.len() - 2], .Standard)?
+            .Some(std.text.from_utf8_slice(name.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+    } else {
+        for index in 0..value.len() {
+            let byte = value.byte(index)
+            if byte != 9 && (byte < 32 || byte > 126) { return .None }
+        }
+        .Some(value.clone())
+    }
+}
+
+fn validate_headers(request: http.Request, root: std.json.DocNode, method: str, id: str) -> Option<http.Response> {
+    let .Some(version) = request.header("mcp-protocol-version") else {
+        return .Some(rpc_error(400, -32020, "Missing MCP-Protocol-Version", id))
+    }
+    let body_version: Option<str> = if root.get("params") is .Some(params) && params.get("_meta") is .Some(meta) {
+        string_field(meta, MCP_VERSION_KEY)
+    } else { .None }
+    if body_version != .Some(version.clone()) {
+        return .Some(rpc_error(400, -32020, "MCP-Protocol-Version does not match request metadata", id))
+    }
+    if version != MCP_VERSION {
+        let details = ",\"data\":{\"supported\":[\"$MCP_VERSION\"],\"requested\":${std.json.encode(version)}}"
+        return .Some(rpc_error(400, -32022, "Unsupported protocol version", id, details))
+    }
+    if request.header("mcp-method") != .Some(method.clone()) {
+        return .Some(rpc_error(400, -32020, "Mcp-Method is missing or does not match the request method", id))
+    }
+    if method == "tools/call" || method == "resources/read" || method == "prompts/get" {
+        let field = if method == "resources/read" { "uri" } else { "name" }
+        if root.get("params") is .Some(params) && string_field(params, field) is .Some(name)
+            && request.header("mcp-name") is .Some(header) && decoded_name(header) == .Some(move name)
+        {
+            return .None
+        }
+        return .Some(rpc_error(400, -32020, "Mcp-Name is missing or does not match the request target", id))
+    }
+    .None
+}
+
+fn modern_discovery(root: std.json.DocNode, result: std.json.DocNode) -> http.Response {
+    // Blood's core advertises its handshake-era versions too. This listener supports only modern.
+    let discovery = std.json.object()
+    let fields = result.fields()
+    while fields.next(result) is .Some(field) {
+        if !field.key_eq("supportedVersions") {
+            discovery.push(field.key_str(), field.value.to_value())
+        }
+    }
+    let versions = std.buf.new<std.json.Value>()
+    versions.push(.Str(MCP_VERSION))
+    discovery.push("supportedVersions", .List(move versions))
+
+    let envelope = std.json.object()
+    let members = root.fields()
+    while members.next(root) is .Some(member) {
+        if !member.key_eq("result") {
+            envelope.push(member.key_str(), member.value.to_value())
+        }
+    }
+    envelope.push("result", discovery.finish())
+    http.Response.json(200, envelope.finish())
+}
+
+fn respond(api: Desktop, catalog: mcp.Catalog, request: http.Request) -> http.Response needs { http.Client } {
+    let body = request.body_bytes()
+    if body.len() > mcp.DEFAULT_MAX_MESSAGE_BYTES { return http.Response.status(413) }
+    let doc = try { std.json.Doc.parse_bytes(body)? } catch {
+        std.json.Bad { .. } => return rpc_error(400, -32700, "Parse error")
+    }
+    let root = doc.root()
+    let id = request_id_member(root)
+    let .Some(method) = string_field(root, "method") else {
+        return rpc_error(400, -32600, "Expected a single JSON-RPC request", id)
+    }
+    if string_field(root, "jsonrpc") != .Some("2.0") || (root.get("id") is .Some(_) && id == "") {
+        return rpc_error(400, -32600, "Invalid JSON-RPC request", id)
+    }
+    if id == "" {
+        return rpc_error(400, -32600, "Client notifications are not supported")
+    }
+    if validate_headers(request, root, method, id) is .Some(error) { return error }
+    try {
+        let session = mcp.Session.new(mcp.Session.Config.new("logseq-mcp", "0.2.0"), catalog.clone())?
+        if session.feed(body) is .Some(.CallTool(call)) {
+            let result = handle(api, call)
+            let _ = session.reply_tool(call.id, move result)
+        }
+        let frames = session.take_outbound()
+        if frames.len() != 1 { return rpc_error(500, -32603, "Expected one MCP response", id) }
+        let wire = frames[0].bytes.view_of()
+        let response = std.json.Doc.parse_bytes(wire)?
+        if method == "server/discover" && response.root().get("result") is .Some(result) {
+            return modern_discovery(response.root(), result)
+        }
+        let status = if response.root().get("error") is .Some(error) && error.get("code") is .Some(code) {
+            match code.as_i64() {
+                .Some(-32601) => 404u16
+                .Some(-32603) => 500u16
+                _ => 400u16
+            }
+        } else { 200u16 }
+        json_response(status, std.text.from_utf8_slice(wire)?)
+    } catch {
+        mcp.Error { .. } => rpc_error(500, -32603, "Could not create the MCP request handler", id)
+        std.json.Bad { .. } => rpc_error(500, -32603, "MCP response was not valid JSON", id)
+        std.Malformed { .. } => rpc_error(500, -32603, "MCP response was not valid UTF-8", id)
+    }
+}

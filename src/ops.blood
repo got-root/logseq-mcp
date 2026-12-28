@@ -1,0 +1,632 @@
+namespace logseq_mcp
+
+@derive(std.Json)
+struct BlockIdentity {
+    uuid: str
+    parent_id: u64 = 0
+    page_uuid: Option<str> = .None
+    content: str = ""
+}
+
+fn resolve_page(api: Desktop, graph: str, identity: str) -> std.json.Value needs { http.Client } fails { ApiError } {
+    api.require_graph(graph)?
+    let page = api.page(identity)?
+    api.require_graph(graph)?
+    move page
+}
+
+fn page_uuid(page: std.json.Value) -> str fails { ApiError } {
+    let .Some(uuid) = field(page, "uuid") else {
+        fail ApiError { message: "Logseq did not return the page UUID" }
+    }
+    uuid
+}
+
+fn page_entity_id(page: std.json.Value) -> u64 fails { ApiError } {
+    let .Some(id) = number(page, "id") else {
+        fail ApiError { message: "Logseq did not return the page entity ID" }
+    }
+    id
+}
+
+fn block_summary(block: std.json.Value) -> BlockIdentity fails { ApiError } {
+    let .Some(uuid) = field(block, "uuid") else {
+        fail ApiError { message: "Logseq did not return the block UUID" }
+    }
+    let owner: Option<u64> = parent_entity_id(block)
+    let page: Option<str> = if block.get_view("page") is .Some(owner) { field(owner, "uuid") } else { .None }
+    BlockIdentity {
+        uuid,
+        parent_id: owner ?? 0,
+        page_uuid: page,
+        content: field(block, "content") ?? "",
+    }
+}
+
+fn page_exists(api: Desktop, identity: str) -> Option<str> needs { http.Client } fails { ApiError } {
+    try {
+        let found = api.page(identity)?
+        .Some(page_uuid(found)?)
+    } catch {
+        ApiError { message } => if message == "Logseq page not found" { .None } else { fail ApiError { message: move message } }
+    }
+}
+
+/// A write response is not proof the change landed; every write is followed by a read-back.
+fn write_call(api: Desktop, method: str, args: str) -> str needs { http.Client } {
+    try {
+        let _ = api.request(method, args)?
+        "Logseq responded to the write."
+    } catch {
+        ApiError { message } => move message
+    }
+}
+
+// ---------- Reads ----------
+
+fn read_page_blocks(api: Desktop, graph: str, identity: str) -> std.json.Value needs { http.Client } fails { ApiError } {
+    let page = resolve_page(api, graph, identity)?
+    let uuid = page_uuid(page)?
+    let arg = std.json.encode(uuid)
+    let doc = api.request("logseq.Editor.getPageBlocksTree", "[$arg]")?
+    api.require_graph(graph)?
+    if doc.root().is_null() {
+        return std.json.Value.parse("[]") ?? .Null
+    }
+    doc.root().to_value()
+}
+
+fn read_block(api: Desktop, graph: str, uuid: str, children: bool) -> std.json.Value needs { http.Client } fails { ApiError } {
+    require_uuid(uuid, "Block UUID")?
+    api.require_graph(graph)?
+    let block = api.block(uuid, children)?
+    api.require_graph(graph)?
+    block
+}
+
+fn read_search(api: Desktop, args: SearchArgs) -> std.json.Value needs { http.Client } fails { ApiError } {
+    if args.query.trim() == "" || args.limit == 0 || args.limit > 100 {
+        fail ApiError { message: "Supply a nonempty query and limit from 1 to 100" }
+    }
+    api.require_graph(args.graph)?
+    let query = std.json.encode(args.query)
+    let results = api.request("logseq.App.search", "[$query,{\"limit\":${args.limit}}]")?
+    api.require_graph(args.graph)?
+    if !results.root().is_object() {
+        fail ApiError { message: "Logseq did not return search results" }
+    }
+    results.to_value()
+}
+
+// ---------- Block writes ----------
+
+@derive(std.Json)
+struct AppendReceipt {
+    note_uuid: str
+    already_present: bool
+}
+
+fn append_note(api: Desktop, args: AppendArgs) -> AppendReceipt needs { http.Client } fails { ApiError } {
+    require_uuid(args.page_uuid, "Page UUID")?
+    require_uuid(args.note_uuid, "Note UUID")?
+    if args.page_uuid == args.note_uuid || args.text.trim() == "" {
+        fail ApiError { message: "Supply distinct page and note UUIDs and nonempty text" }
+    }
+    api.require_graph(args.graph)?
+    let target = api.page(args.page_uuid)?
+    if page_uuid(target)? != args.page_uuid {
+        fail ApiError { message: "Logseq returned a different target UUID" }
+    }
+    let expected_parent = page_entity_id(target)?
+    let page_arg = std.json.encode(args.page_uuid)
+    let note_arg = std.json.encode(args.note_uuid)
+    let existing = api.request("logseq.DB.getBlock", "[$note_arg]")?
+    if !existing.root().is_null() {
+        let found = block_summary(existing.to_value())?
+        if found.uuid != args.note_uuid || found.content != args.text || found.parent_id != expected_parent {
+            fail ApiError { message: "Existing note UUID conflicts with the requested content or parent" }
+        }
+        api.require_graph(args.graph)?
+        return AppendReceipt { note_uuid: args.note_uuid.clone(), already_present: true }
+    }
+    let text_arg = std.json.encode(args.text)
+    api.require_graph(args.graph)?
+    let outcome = write_call(api, "logseq.Editor.appendBlockInPage",
+                             "[$page_arg,$text_arg,{\"customUUID\":$note_arg}]")
+    try {
+        api.require_graph(args.graph)?
+        let result = api.request("logseq.DB.getBlock", "[$note_arg]")?
+        api.require_graph(args.graph)?
+        let found = block_summary(result.to_value())?
+        if found.uuid != args.note_uuid || found.content != args.text || found.parent_id != expected_parent {
+            fail ApiError { message: "Note was not found as requested" }
+        }
+    } catch {
+        ApiError { .. } => fail ApiError {
+            message: "Append outcome could not be verified. Reuse the same note UUID if retrying. $outcome"
+        }
+    }
+    AppendReceipt { note_uuid: args.note_uuid.clone(), already_present: false }
+}
+
+fn append_block(api: Desktop, graph: str, page: str, uuid: str, content: str, prepend: bool) -> BlockIdentity
+    needs { http.Client } fails { ApiError }
+{
+    require_uuid(uuid, "Block UUID")?
+    if content.trim() == "" {
+        fail ApiError { message: "Block content is required" }
+    }
+    let target = resolve_page(api, graph, page)?
+    let target_uuid = page_uuid(target)?
+    let target_id = page_entity_id(target)?
+    if block_if_present(api, uuid)? is .Some(found) {
+        api.require_graph(graph)?
+        return checked_block(found, uuid, target_id, content)?
+    }
+    let page_arg = std.json.encode(target_uuid)
+    let text_arg = std.json.encode(content)
+    let uuid_arg = std.json.encode(uuid)
+    let method = if prepend { "logseq.Editor.prependBlockInPage" } else { "logseq.Editor.appendBlockInPage" }
+    api.require_graph(graph)?
+    let outcome = write_call(api, method, "[$page_arg,$text_arg,{\"customUUID\":$uuid_arg}]")
+    written_block(api, graph, uuid, target_id, content, outcome)?
+}
+
+fn insert_block(api: Desktop, graph: str, target_uuid: str, uuid: str, content: str, sibling: bool, before: bool)
+    -> BlockIdentity needs { http.Client } fails { ApiError }
+{
+    require_uuid(uuid, "Block UUID")?
+    require_uuid(target_uuid, "Target UUID")?
+    if content.trim() == "" {
+        fail ApiError { message: "Block content is required" }
+    }
+    api.require_graph(graph)?
+    let target = api.block(target_uuid, false)?
+    let expected_parent = if sibling { parent_entity_id(target) ?? 0 } else { number(target, "id") ?? 0 }
+    if expected_parent == 0 || target_uuid == uuid {
+        fail ApiError { message: "Cannot verify the requested insertion parent" }
+    }
+    if block_if_present(api, uuid)? is .Some(found) {
+        api.require_graph(graph)?
+        return checked_block(found, uuid, expected_parent, content)?
+    }
+    let target_arg = std.json.encode(target_uuid)
+    let text_arg = std.json.encode(content)
+    let uuid_arg = std.json.encode(uuid)
+    let options = "{\"customUUID\":$uuid_arg,\"sibling\":$sibling,\"before\":$before}"
+    api.require_graph(graph)?
+    let outcome = write_call(api, "logseq.Editor.insertBlock", "[$target_arg,$text_arg,$options]")
+    written_block(api, graph, uuid, expected_parent, content, outcome)?
+}
+
+fn update_block(api: Desktop, graph: str, uuid: str, content: str) -> BlockIdentity
+    needs { http.Client } fails { ApiError }
+{
+    require_uuid(uuid, "Block UUID")?
+    if content.trim() == "" {
+        fail ApiError { message: "Block content is required" }
+    }
+    api.require_graph(graph)?
+    let before = block_summary(api.block(uuid, false)?)?
+    let uuid_arg = std.json.encode(uuid)
+    let text_arg = std.json.encode(content)
+    api.require_graph(graph)?
+    let outcome = write_call(api, "logseq.Editor.updateBlock", "[$uuid_arg,$text_arg]")
+    written_block(api, graph, uuid, before.parent_id, content, outcome)?
+}
+
+fn delete_block(api: Desktop, graph: str, uuid: str) -> str needs { http.Client } fails { ApiError } {
+    require_uuid(uuid, "Block UUID")?
+    api.require_graph(graph)?
+    let before = api.block(uuid, false)?
+    if field(before, "uuid") != .Some(uuid.clone()) || has(before, "name") {
+        fail ApiError { message: "Logseq did not return the requested block" }
+    }
+    let arg = std.json.encode(uuid)
+    api.require_graph(graph)?
+    let outcome = write_call(api, "logseq.Editor.removeBlock", "[$arg]")
+    api.require_graph(graph)?
+    let found = block_if_present(api, uuid)?
+    api.require_graph(graph)?
+    if found is .Some(block) {
+        if recycled(block, uuid) { return "Block moved to Recycle" }
+        fail ApiError { message: "Block could not be verified as deleted. $outcome" }
+    }
+    "Block deleted"
+}
+
+fn block_if_present(api: Desktop, uuid: str) -> Option<std.json.Value> needs { http.Client } fails { ApiError } {
+    let arg = std.json.encode(uuid)
+    let doc = api.request("logseq.Editor.getBlock", "[$arg]")?
+    if doc.root().is_null() { return .None }
+    .Some(doc.to_value())
+}
+
+fn checked_block(found: std.json.Value, uuid: str, parent_id: u64, content: str) -> BlockIdentity fails { ApiError } {
+    let summary = block_summary(found)?
+    if summary.uuid != uuid || summary.parent_id != parent_id || summary.content != content {
+        fail ApiError { message: "Block UUID, parent or content did not match the request" }
+    }
+    move summary
+}
+
+/// Reads the block back after a write. A failed or absent read-back is reported as unverified
+/// rather than success; callers reuse the same UUID to retry without duplicating.
+fn written_block(api: Desktop, graph: str, uuid: str, parent_id: u64, content: str, outcome: str) -> BlockIdentity
+    needs { http.Client } fails { ApiError }
+{
+    try {
+        api.require_graph(graph)?
+        let found = api.block(uuid, false)?
+        api.require_graph(graph)?
+        checked_block(found, uuid, parent_id, content)?
+    } catch {
+        ApiError { message } => fail ApiError {
+            message: "Write could not be verified. Reuse the same UUID if retrying. $outcome $message"
+        }
+    }
+}
+
+// ---------- Page writes ----------
+
+fn require_title(title: str) fails { ApiError } {
+    if title.trim() == "" || title.contains("#") {
+        fail ApiError { message: "Page title is required and cannot contain '#'" }
+    }
+}
+
+/// Creates a sub-page by appending `Title #Page` under the parent page.
+/// The API's createPage has no parent option, so this is the only creation path that nests.
+fn create_sub_page(api: Desktop, graph: str, parent: str, move title: str, move uuid: str) -> std.json.Value
+    needs { http.Client } fails { ApiError }
+{
+    require_uuid(uuid, "Page UUID")?
+    require_title(title)?
+    let parent_page = resolve_page(api, graph, parent)?
+    let parent_uuid = page_uuid(parent_page)?
+    let expected_parent = page_entity_id(parent_page)?
+    match page_exists(api, uuid)? {
+        .Some(_) => {
+            let found = api.page(uuid)?
+            api.require_graph(graph)?
+            if field(found, "uuid") == .Some(uuid.clone()) && field(found, "title") == .Some(title.clone())
+                && page_parent_uuid(found) == .Some(parent_uuid.clone()) {
+                return found
+            }
+            fail ApiError { message: "That UUID already exists with a different title or parent" }
+        }
+        .None => ()
+    }
+    let parent_arg = std.json.encode(parent_uuid)
+    let text_arg = std.json.encode("$title #Page")
+    let uuid_arg = std.json.encode(uuid)
+    api.require_graph(graph)?
+    let outcome = write_call(api, "logseq.Editor.appendBlockInPage", "[$parent_arg,$text_arg,{\"customUUID\":$uuid_arg}]")
+    try {
+        api.require_graph(graph)?
+        let found = api.page(uuid)?
+        let found_uuid = page_uuid(found)?
+        api.require_graph(graph)?
+        if found_uuid != uuid || page_parent_uuid(found) != .Some(parent_uuid.clone())
+            || parent_entity_id(found) != .Some(expected_parent) {
+            fail ApiError { message: "Page was created but its parent could not be verified" }
+        }
+        if field(found, "title") != .Some(title) {
+            fail ApiError { message: "Page was created with an unexpected title" }
+        }
+        found
+    } catch {
+        ApiError { message } => fail ApiError {
+            message: "Page creation could not be verified. Reuse the same UUID if retrying. $outcome $message"
+        }
+    }
+}
+
+fn page_parent_uuid(page: std.json.Value) -> Option<str> {
+    if field(page, "parentUuid") is .Some(uuid) { return .Some(move uuid) }
+    if page.get_view("parent") is .Some(parent) { field(parent, "uuid") } else { .None }
+}
+
+/// Creates a top-level page. The API has no parent-at-creation option.
+fn create_top_page(api: Desktop, graph: str, move title: str, move uuid: str) -> std.json.Value
+    needs { http.Client } fails { ApiError } {
+    require_uuid(uuid, "Page UUID")?
+    require_title(title)?
+    api.require_graph(graph)?
+    match page_exists(api, title)? {
+        .Some(existing) => {
+            let found = api.page(title)?
+            api.require_graph(graph)?
+            if existing == uuid && field(found, "uuid") == .Some(uuid.clone()) {
+                return found
+            }
+            fail ApiError { message: "A page with that title already exists with a different UUID" }
+        }
+        .None => ()
+    }
+    let title_arg = std.json.encode(title)
+    let options = "{\"customUUID\":${std.json.encode(uuid)},\"redirect\":false}"
+    api.require_graph(graph)?
+    let outcome = write_call(api, "logseq.Editor.createPage", "[$title_arg,null,$options]")
+    try {
+        api.require_graph(graph)?
+        let found = api.page(uuid)?
+        api.require_graph(graph)?
+        if page_uuid(found)? != uuid || field(found, "title") != .Some(title.clone()) {
+            fail ApiError { message: "Page was created with an unexpected UUID or title" }
+        }
+        found
+    } catch {
+        ApiError { message } => fail ApiError {
+            message: "Page creation could not be verified. Reuse the same UUID if retrying. $outcome $message"
+        }
+    }
+}
+
+fn move_block(api: Desktop, args: MoveArgs) -> BlockIdentity needs { http.Client } fails { ApiError } {
+    require_uuid(args.source_uuid, "Source UUID")?
+    require_uuid(args.target_uuid, "Target UUID")?
+    if args.source_uuid == args.target_uuid {
+        fail ApiError { message: "Source and target must differ" }
+    }
+    api.require_graph(args.graph)?
+    let source = api.block(args.source_uuid, false)?
+    if has(source, "name") {
+        fail ApiError { message: "Source is a page; use the page move operation" }
+    }
+    let before = block_summary(source)?
+    let target = api.block(args.target_uuid, false)?
+    let expected_parent = page_entity_id(target)?
+    api.require_graph(args.graph)?
+    if before.uuid != args.source_uuid || field(target, "uuid") != .Some(args.target_uuid.clone()) {
+        fail ApiError { message: "Logseq returned different source or target UUIDs" }
+    }
+    if before.parent_id == expected_parent { return before }
+    let source_arg = std.json.encode(args.source_uuid)
+    let target_arg = std.json.encode(args.target_uuid)
+    let outcome = write_call(api, "logseq.Editor.moveBlock", "[$source_arg,$target_arg,{\"children\":true}]")
+    written_block(api, args.graph, args.source_uuid, expected_parent, before.content, outcome)?
+}
+
+/// Moves a page under another page and verifies the reported parent UUID.
+fn move_under(api: Desktop, graph: str, source_uuid: str, target_uuid: str) -> std.json.Value
+    needs { http.Client } fails { ApiError } {
+    require_uuid(source_uuid, "Source UUID")?
+    require_uuid(target_uuid, "Target UUID")?
+    if source_uuid == target_uuid {
+        fail ApiError { message: "Source and target must differ" }
+    }
+    api.require_graph(graph)?
+    let source = api.page(source_uuid)?
+    let target = api.page(target_uuid)?
+    api.require_graph(graph)?
+    if page_uuid(source)? != source_uuid || page_uuid(target)? != target_uuid {
+        fail ApiError { message: "Logseq returned different page UUIDs" }
+    }
+    if page_parent_uuid(source) == .Some(target_uuid.clone()) {
+        return source
+    }
+    let source_arg = std.json.encode(source_uuid)
+    let target_arg = std.json.encode(target_uuid)
+    let outcome = write_call(api, "logseq.Editor.moveBlock", "[$source_arg,$target_arg,{\"children\":true}]")
+    try {
+        api.require_graph(graph)?
+        let moved = api.page(source_uuid)?
+        api.require_graph(graph)?
+        if page_uuid(moved)? != source_uuid || page_parent_uuid(moved) != .Some(target_uuid.clone()) {
+            fail ApiError { message: "Page move did not take effect" }
+        }
+        moved
+    } catch {
+        ApiError { message } => fail ApiError {
+            message: "Page move could not be verified. $outcome $message"
+        }
+    }
+}
+
+fn delete_page(api: Desktop, graph: str, identity: str) -> str needs { http.Client } fails { ApiError } {
+    require_uuid(identity, "Page UUID")?
+    api.require_graph(graph)?
+    let page = api.page(identity)?
+    let uuid = page_uuid(page)?
+    if uuid != identity { fail ApiError { message: "Logseq returned a different page UUID" } }
+    let arg = std.json.encode(uuid)
+    api.require_graph(graph)?
+    let outcome = write_call(api, "logseq.Editor.deletePage", "[$arg]")
+    api.require_graph(graph)?
+    let found = api.request("logseq.DB.getPage", "[$arg]")?
+    api.require_graph(graph)?
+    if !found.root().is_null() {
+        if recycled(found.to_value(), uuid) { return "Page moved to Recycle" }
+        fail ApiError { message: "Page delete could not be verified. $outcome" }
+    }
+    "Page deleted"
+}
+
+fn recycled(entity: std.json.Value, uuid: str) -> bool {
+    field(entity, "uuid") == .Some(uuid.clone())
+        && number(entity, ":logseq.property/deleted-at") is .Some(_)
+}
+
+fn rename_page(api: Desktop, graph: str, identity: str, title: str) -> std.json.Value needs { http.Client } fails { ApiError } {
+    require_title(title)?
+    api.require_graph(graph)?
+    let page = api.page(identity)?
+    let uuid = page_uuid(page)?
+    let uuid_arg = std.json.encode(uuid)
+    let title_arg = std.json.encode(title)
+    api.require_graph(graph)?
+    let outcome = write_call(api, "logseq.Editor.renamePage", "[$uuid_arg,$title_arg]")
+    try {
+        api.require_graph(graph)?
+        let found = api.page(title)?
+        api.require_graph(graph)?
+        if page_uuid(found)? != uuid {
+            fail ApiError { message: "Renamed page not found under the new title" }
+        }
+        found
+    } catch {
+        ApiError { message } => fail ApiError {
+            message: "Rename could not be verified. $outcome $message"
+        }
+    }
+}
+
+
+// ---------- Tag and property writes ----------
+
+fn property_value(api: Desktop, uuid: str, key: str) -> std.json.Value needs { http.Client } fails { ApiError } {
+    let arg = std.json.encode(uuid)
+    let key_arg = std.json.encode(key)
+    let doc = api.request("logseq.Editor.getBlockProperty", "[$arg,$key_arg]")?
+    doc.to_value()
+}
+
+fn set_property(api: Desktop, graph: str, identity: str, key: str, value: std.json.Value) -> str
+    needs { http.Client } fails { ApiError } {
+    if key.trim() == "" || value.is_null() {
+        fail ApiError { message: "Supply a property key and non-null value; use remove_property to clear it" }
+    }
+    api.require_graph(graph)?
+    let uuid = resolve_block_uuid(api, identity)?
+    let arg = std.json.encode(uuid)
+    let key_arg = std.json.encode(key)
+    let value_arg = std.json.encode(value)
+    api.require_graph(graph)?
+    let outcome = write_call(api, "logseq.Editor.upsertBlockProperty", "[$arg,$key_arg,$value_arg,null]")
+    try {
+        api.require_graph(graph)?
+        let actual = property_value(api, uuid, key)?
+        api.require_graph(graph)?
+        if actual != value { fail ApiError { message: "Property value could not be verified after the write" } }
+        "Property set and verified"
+    } catch {
+        ApiError { message } => fail ApiError { message: "$outcome $message" }
+    }
+}
+
+fn remove_property(api: Desktop, graph: str, identity: str, key: str) -> str
+    needs { http.Client } fails { ApiError } {
+    if key.trim() == "" {
+        fail ApiError { message: "Property key is required" }
+    }
+    api.require_graph(graph)?
+    let uuid = resolve_block_uuid(api, identity)?
+    let arg = std.json.encode(uuid)
+    let key_arg = std.json.encode(key)
+    api.require_graph(graph)?
+    let outcome = write_call(api, "logseq.Editor.removeBlockProperty", "[$arg,$key_arg]")
+    try {
+        api.require_graph(graph)?
+        let target = api.block(uuid, false)?
+        let actual = property_value(api, uuid, key)?
+        api.require_graph(graph)?
+        if field(target, "uuid") != .Some(uuid.clone()) || !actual.is_null() {
+            fail ApiError { message: "Property is still present after the write" }
+        }
+        "Property removed and verified"
+    } catch {
+        ApiError { message } => fail ApiError { message: "$outcome $message" }
+    }
+}
+
+/// The block's `tags` are entity ids. A tag is present when its resolved id is in that list.
+fn tag_id(api: Desktop, tag: str) -> Option<u64> needs { http.Client } fails { ApiError } {
+    let arg = std.json.encode(tag)
+    let doc = api.request("logseq.DB.getTag", "[$arg]")?
+    number_field(doc.root(), "id")
+}
+
+fn tag_ids(api: Desktop, uuid: str) -> Vec<u64> needs { http.Client } fails { ApiError } {
+    let arg = std.json.encode(uuid)
+    let doc = api.request("logseq.Editor.getBlock", "[$arg]")?
+    if string_field(doc.root(), "uuid") != .Some(uuid.clone()) {
+        fail ApiError { message: "Logseq did not return the requested tag target" }
+    }
+    let ids = Vec.new<u64>()
+    let .Some(tags) = doc.root().get("tags") else { return ids }
+    let entries = tags.elems()
+    while entries.next(tags) is .Some(entry) {
+        if entry.as_u64() is .Some(id) {
+            ids.push(id)
+        } else if number_field(entry, "id") is .Some(id) {
+            ids.push(id)
+        } else {
+            fail ApiError { message: "Logseq returned an unrecognized tag reference" }
+        }
+    }
+    ids
+}
+
+fn has_tag(api: Desktop, uuid: str, tag: u64) -> bool needs { http.Client } fails { ApiError } {
+    tag_ids(api, uuid)?.contains(tag)
+}
+
+fn add_tag(api: Desktop, graph: str, identity: str, tag: str) -> str needs { http.Client } fails { ApiError } {
+    if tag.trim() == "" {
+        fail ApiError { message: "Tag is required" }
+    }
+    api.require_graph(graph)?
+    let .Some(tag_eid) = tag_id(api, tag)? else {
+        fail ApiError { message: "Tag not found" }
+    }
+    let uuid = resolve_block_uuid(api, identity)?
+    let already = has_tag(api, uuid, tag_eid)?
+    api.require_graph(graph)?
+    if already { return "Tag already present" }
+    let arg = std.json.encode(uuid)
+    let tag_arg = std.json.encode(tag_eid)
+    let outcome = write_call(api, "logseq.DB.addBlockTag", "[$arg,$tag_arg]")
+    try {
+        api.require_graph(graph)?
+        let found = has_tag(api, uuid, tag_eid)?
+        api.require_graph(graph)?
+        if !found {
+            fail ApiError { message: "Tag could not be verified after the write" }
+        }
+        "Tag added and verified"
+    } catch {
+        ApiError { message } => fail ApiError { message: "$outcome $message" }
+    }
+}
+
+fn remove_tag(api: Desktop, graph: str, identity: str, tag: str) -> str needs { http.Client } fails { ApiError } {
+    if tag.trim() == "" {
+        fail ApiError { message: "Tag is required" }
+    }
+    api.require_graph(graph)?
+    let .Some(tag_eid) = tag_id(api, tag)? else {
+        fail ApiError { message: "Tag not found" }
+    }
+    let uuid = resolve_block_uuid(api, identity)?
+    let arg = std.json.encode(uuid)
+    let tag_arg = std.json.encode(tag_eid)
+    let already = has_tag(api, uuid, tag_eid)?
+    api.require_graph(graph)?
+    if !already { return "Tag already absent" }
+    let outcome = write_call(api, "logseq.DB.removeBlockTag", "[$arg,$tag_arg]")
+    try {
+        api.require_graph(graph)?
+        let found = has_tag(api, uuid, tag_eid)?
+        api.require_graph(graph)?
+        if found {
+            fail ApiError { message: "Tag is still present after the write" }
+        }
+        "Tag removed and verified"
+    } catch {
+        ApiError { message } => fail ApiError { message: "$outcome $message" }
+    }
+}
+
+/// Property and tag calls need the entity's UUID: a block UUID, or a page title or UUID.
+fn resolve_block_uuid(api: Desktop, identity: str) -> str needs { http.Client } fails { ApiError } {
+    if is_uuid(identity) {
+        let entity = api.block(identity, false)?
+        if field(entity, "uuid") != .Some(identity.clone()) {
+            fail ApiError { message: "Logseq returned a different entity UUID" }
+        }
+        return identity.clone()
+    }
+    let page = api.page(identity)?
+    page_uuid(page)?
+}

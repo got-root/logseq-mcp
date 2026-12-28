@@ -1,0 +1,6 @@
+/build/
+
+# Local credentials and configuration
+.env
+.env.*
+server.env

@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check release tag and extract notes
+        if: inputs.release
+        shell: bash
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if [[ "$GITHUB_REF_TYPE" != tag || ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected a release tag of the form vX.Y.Z"
+            exit 1
+          fi
+          test "$(git cat-file -t "refs/tags/$tag")" = tag
+          git merge-base --is-ancestor HEAD origin/main
+          printf 'LOGSEQ_MCP_EXPECTED_VERSION=%s\n' "${tag#v}" >> "$GITHUB_ENV"
+          mkdir -p dist
+          awk -v heading="## $tag" '
+            $0 == heading { found = 1; next }
+            found && /^## / { exit }
+            found && NF { has_notes = 1 }
+            found { print }
+            END { if (!has_notes) exit 1 }
+          ' CHANGELOG.md > dist/release-notes.md
+
+      - uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+
+      - name: Fetch locked packages
+        run: blood pkg fetch --frozen
+
+      - name: Check, lint, build, and test
+        run: |
+          blood --frozen check
+          blood --frozen lint
+          blood --frozen build -o build/logseq-mcp
+          blood --frozen test --engine native --timeout 20
+
+      - name: Verify systemd unit against the build
+        run: |
+          sed "s|%h/.local/bin/logseq-mcp|$PWD/build/logseq-mcp|" deploy/logseq-mcp.service > "$RUNNER_TEMP/logseq-mcp.service"
+          systemd-analyze verify "$RUNNER_TEMP/logseq-mcp.service"
+
+      - name: Package tested release
+        if: inputs.release
+        run: |
+          archive="logseq-mcp-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
+          staging="$RUNNER_TEMP/logseq-mcp-package"
+          mkdir -p "$staging"
+          install -m 0755 build/logseq-mcp "$staging/logseq-mcp"
+          install -m 0644 deploy/logseq-mcp.service "$staging/logseq-mcp.service"
+          tar -czf "dist/$archive" -C "$staging" logseq-mcp logseq-mcp.service
+          cd dist
+          sha256sum "$archive" > SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: inputs.release
+        with:
+          name: release-linux-x86_64
+          path: dist/
+          if-no-files-found: error
