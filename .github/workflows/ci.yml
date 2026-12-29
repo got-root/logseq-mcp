@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
   workflow_call:
@@ -13,17 +14,45 @@ on:
 permissions:
   contents: read
 
+# PRs and pushes to main verify on Linux x86-64. Adding the `verify` label
+# to a PR also verifies natively on every release platform; release builds
+# always do. The matrix is built from a job output because `strategy.matrix`
+# and job-level `if` cannot read the `env` context.
 jobs:
+  plan:
+    name: Select platforms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - name: Select the verification matrix
+        id: select
+        env:
+          ALL_PLATFORMS: '{"include":[{"runner":"ubuntu-24.04","platform":"linux-x86_64","setup":"action"},{"runner":"ubuntu-24.04-arm","platform":"linux-aarch64","setup":"installer"},{"runner":"macos-15","platform":"macos-arm64","setup":"action"}]}'
+          LINUX_ONLY: '{"include":[{"runner":"ubuntu-24.04","platform":"linux-x86_64","setup":"action"}]}'
+          IS_RELEASE: ${{ inputs.release }}
+          IS_LABELED: ${{ github.event.action == 'labeled' }}
+          ADDED_LABEL: ${{ github.event.label.name }}
+          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'verify') }}
+        run: |
+          set -euo pipefail
+          # An unrelated label must not start a redundant verification run.
+          if [[ "$IS_LABELED" == true && "$ADDED_LABEL" != verify ]]; then
+            echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
+          elif [[ "$IS_RELEASE" == true || "$HAS_LABEL" == true ]]; then
+            printf 'matrix=%s\n' "$ALL_PLATFORMS" >> "$GITHUB_OUTPUT"
+          else
+            printf 'matrix=%s\n' "$LINUX_ONLY" >> "$GITHUB_OUTPUT"
+          fi
+
   verify:
     name: Verify (${{ matrix.platform }})
+    needs: plan
+    if: needs.plan.outputs.matrix != '{"include":[]}'
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            platform: linux-x86_64
-          - runner: macos-15
-            platform: macos-arm64
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
@@ -45,8 +74,9 @@ jobs:
           git merge-base --is-ancestor HEAD origin/main
           printf 'LOGSEQ_MCP_EXPECTED_VERSION=%s\n' "${tag#v}" >> "$GITHUB_ENV"
 
+      # Run on one Linux runner only, so a single release-notes.md is published.
       - name: Extract release notes
-        if: inputs.release && runner.os == 'Linux'
+        if: inputs.release && matrix.platform == 'linux-x86_64'
         run: |
           mkdir -p dist
           awk -v heading="## $GITHUB_REF_NAME" '
@@ -57,7 +87,35 @@ jobs:
             END { if (!has_notes) exit 1 }
           ' CHANGELOG.md > dist/release-notes.md
 
+      # The upstream setup action does not support Linux aarch64 hosts. Release
+      # builds for that platform use the installer from the same pinned commit,
+      # which verifies the archive against the release SHA256SUMS before install.
+      - name: Read the toolchain pin
+        if: matrix.setup == 'installer'
+        shell: bash
+        run: |
+          version=$(sed -n 's/^ *toolchain: *"\(.*\)", *$/\1/p' package.blood)
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+            echo "::error::could not read the X.Y.Z toolchain pin from package.blood"; exit 1
+          }
+          echo "BLOOD_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install Blood (Linux aarch64)
+        if: matrix.setup == 'installer'
+        shell: bash
+        env:
+          BLOOD_TOOLCHAIN_REPO: anomalyco/blood
+        run: |
+          installer="$RUNNER_TEMP/blood-install.sh"
+          curl -fsSL --retry 3 \
+            https://raw.githubusercontent.com/anomalyco/blood/5e39bf1df33b6f948a10ad29dc8060682bf0233d/tools/install/install.sh \
+            -o "$installer"
+          sh "$installer" --root "$HOME/.blood" --version "$BLOOD_VERSION" --repo "$BLOOD_TOOLCHAIN_REPO"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
       - uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+        if: matrix.setup == 'action'
 
       - name: Fetch locked packages
         run: |

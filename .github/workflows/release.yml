@@ -31,6 +31,11 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          name: release-linux-aarch64
+          path: dist/linux-aarch64
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
           name: release-macos-arm64
           path: dist/macos
 
@@ -40,11 +45,12 @@ jobs:
         working-directory: dist
         run: |
           linux="logseq-mcp-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
+          linux_aarch64="logseq-mcp-${GITHUB_REF_NAME}-linux-aarch64.tar.gz"
           macos="logseq-mcp-${GITHUB_REF_NAME}-macos-arm64.tar.gz"
-          mv "linux/$linux" "macos/$macos" .
-          cat linux/SHA256SUMS.txt macos/SHA256SUMS.txt > SHA256SUMS.txt
+          mv "linux/$linux" "linux-aarch64/$linux_aarch64" "macos/$macos" .
+          cat linux/SHA256SUMS.txt linux-aarch64/SHA256SUMS.txt macos/SHA256SUMS.txt > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" \
-            "$linux" "$macos" SHA256SUMS.txt \
+            "$linux" "$linux_aarch64" "$macos" SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$GITHUB_REF_NAME" --notes-file linux/release-notes.md
