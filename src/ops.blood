@@ -149,54 +149,54 @@ fn append_note(api: Desktop, args: AppendArgs) -> AppendReceipt needs { http.Cli
     AppendReceipt { note_uuid: args.note_uuid.clone(), already_present: false }
 }
 
-fn append_block(api: Desktop, graph: str, page: str, uuid: str, content: str, prepend: bool) -> BlockIdentity
+fn append_block(api: Desktop, args: PageBlockArgs, prepend: bool) -> BlockIdentity
     needs { http.Client } fails { ApiError }
 {
-    require_uuid(uuid, "Block UUID")?
-    if content.trim() == "" {
+    require_uuid(args.uuid, "Block UUID")?
+    if args.content.trim() == "" {
         fail ApiError { message: "Block content is required" }
     }
-    let target = resolve_page(api, graph, page)?
+    let target = resolve_page(api, args.graph, args.page)?
     let target_uuid = page_uuid(target)?
     let target_id = page_entity_id(target)?
-    if block_if_present(api, uuid)? is .Some(found) {
-        api.require_graph(graph)?
-        return checked_block(found, uuid, target_id, content)?
+    if block_if_present(api, args.uuid)? is .Some(found) {
+        api.require_graph(args.graph)?
+        return checked_block(found, args.uuid, target_id, args.content)?
     }
     let page_arg = std.json.encode(target_uuid)
-    let text_arg = std.json.encode(content)
-    let uuid_arg = std.json.encode(uuid)
+    let text_arg = std.json.encode(args.content)
+    let uuid_arg = std.json.encode(args.uuid)
     let method = if prepend { "logseq.Editor.prependBlockInPage" } else { "logseq.Editor.appendBlockInPage" }
-    api.require_graph(graph)?
+    api.require_graph(args.graph)?
     let outcome = write_call(api, method, "[$page_arg,$text_arg,{\"customUUID\":$uuid_arg}]")
-    written_block(api, graph, uuid, target_id, content, outcome)?
+    written_block(api, args.graph, args.uuid, target_id, args.content, outcome)?
 }
 
-fn insert_block(api: Desktop, graph: str, target_uuid: str, uuid: str, content: str, sibling: bool, before: bool)
-    -> BlockIdentity needs { http.Client } fails { ApiError }
+fn insert_block(api: Desktop, args: InsertBlockArgs) -> BlockIdentity
+    needs { http.Client } fails { ApiError }
 {
-    require_uuid(uuid, "Block UUID")?
-    require_uuid(target_uuid, "Target UUID")?
-    if content.trim() == "" {
+    require_uuid(args.uuid, "Block UUID")?
+    require_uuid(args.target_uuid, "Target UUID")?
+    if args.content.trim() == "" {
         fail ApiError { message: "Block content is required" }
     }
-    api.require_graph(graph)?
-    let target = api.block(target_uuid, false)?
-    let expected_parent = if sibling { parent_entity_id(target) ?? 0 } else { number(target, "id") ?? 0 }
-    if expected_parent == 0 || target_uuid == uuid {
+    api.require_graph(args.graph)?
+    let target = api.block(args.target_uuid, false)?
+    let expected_parent = if args.sibling { parent_entity_id(target) ?? 0 } else { number(target, "id") ?? 0 }
+    if expected_parent == 0 || args.target_uuid == args.uuid {
         fail ApiError { message: "Cannot verify the requested insertion parent" }
     }
-    if block_if_present(api, uuid)? is .Some(found) {
-        api.require_graph(graph)?
-        return checked_block(found, uuid, expected_parent, content)?
+    if block_if_present(api, args.uuid)? is .Some(found) {
+        api.require_graph(args.graph)?
+        return checked_block(found, args.uuid, expected_parent, args.content)?
     }
-    let target_arg = std.json.encode(target_uuid)
-    let text_arg = std.json.encode(content)
-    let uuid_arg = std.json.encode(uuid)
-    let options = "{\"customUUID\":$uuid_arg,\"sibling\":$sibling,\"before\":$before}"
-    api.require_graph(graph)?
+    let target_arg = std.json.encode(args.target_uuid)
+    let text_arg = std.json.encode(args.content)
+    let uuid_arg = std.json.encode(args.uuid)
+    let options = "{\"customUUID\":$uuid_arg,\"sibling\":${args.sibling},\"before\":${args.before}}"
+    api.require_graph(args.graph)?
     let outcome = write_call(api, "logseq.Editor.insertBlock", "[$target_arg,$text_arg,$options]")
-    written_block(api, graph, uuid, expected_parent, content, outcome)?
+    written_block(api, args.graph, args.uuid, expected_parent, args.content, outcome)?
 }
 
 fn update_block(api: Desktop, graph: str, uuid: str, content: str) -> BlockIdentity
@@ -277,19 +277,19 @@ fn require_title(title: str) fails { ApiError } {
 
 /// Creates a sub-page by appending `Title #Page` under the parent page.
 /// The API's createPage has no parent option, so this is the only creation path that nests.
-fn create_sub_page(api: Desktop, graph: str, parent: str, move title: str, move uuid: str) -> std.json.Value
+fn create_sub_page(api: Desktop, move args: CreatePageArgs) -> std.json.Value
     needs { http.Client } fails { ApiError }
 {
-    require_uuid(uuid, "Page UUID")?
-    require_title(title)?
-    let parent_page = resolve_page(api, graph, parent)?
+    require_uuid(args.uuid, "Page UUID")?
+    require_title(args.title)?
+    let parent_page = resolve_page(api, args.graph, args.parent)?
     let parent_uuid = page_uuid(parent_page)?
     let expected_parent = page_entity_id(parent_page)?
-    match page_exists(api, uuid)? {
+    match page_exists(api, args.uuid)? {
         .Some(_) => {
-            let found = api.page(uuid)?
-            api.require_graph(graph)?
-            if field(found, "uuid") == .Some(uuid.clone()) && field(found, "title") == .Some(title.clone())
+            let found = api.page(args.uuid)?
+            api.require_graph(args.graph)?
+            if field(found, "uuid") == .Some(args.uuid.clone()) && field(found, "title") == .Some(args.title.clone())
                 && page_parent_uuid(found) == .Some(parent_uuid.clone()) {
                 return found
             }
@@ -298,20 +298,20 @@ fn create_sub_page(api: Desktop, graph: str, parent: str, move title: str, move 
         .None => ()
     }
     let parent_arg = std.json.encode(parent_uuid)
-    let text_arg = std.json.encode("$title #Page")
-    let uuid_arg = std.json.encode(uuid)
-    api.require_graph(graph)?
+    let text_arg = std.json.encode("${args.title} #Page")
+    let uuid_arg = std.json.encode(args.uuid)
+    api.require_graph(args.graph)?
     let outcome = write_call(api, "logseq.Editor.appendBlockInPage", "[$parent_arg,$text_arg,{\"customUUID\":$uuid_arg}]")
     try {
-        api.require_graph(graph)?
-        let found = api.page(uuid)?
+        api.require_graph(args.graph)?
+        let found = api.page(args.uuid)?
         let found_uuid = page_uuid(found)?
-        api.require_graph(graph)?
-        if found_uuid != uuid || page_parent_uuid(found) != .Some(parent_uuid.clone())
+        api.require_graph(args.graph)?
+        if found_uuid != args.uuid || page_parent_uuid(found) != .Some(parent_uuid.clone())
             || parent_entity_id(found) != .Some(expected_parent) {
             fail ApiError { message: "Page was created but its parent could not be verified" }
         }
-        if field(found, "title") != .Some(title) {
+        if field(found, "title") != .Some(args.title) {
             fail ApiError { message: "Page was created with an unexpected title" }
         }
         found

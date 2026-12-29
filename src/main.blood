@@ -156,15 +156,15 @@ fn handle(api: Desktop, call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Cli
             }
             "append_block" => {
                 let args = call.decode<PageBlockArgs>()?
-                mcp.Tool.Result.text(std.json.encode(append_block(api, args.graph, args.page, args.uuid, args.content, false)?))
+                mcp.Tool.Result.text(std.json.encode(append_block(api, args, false)?))
             }
             "prepend_block" => {
                 let args = call.decode<PageBlockArgs>()?
-                mcp.Tool.Result.text(std.json.encode(append_block(api, args.graph, args.page, args.uuid, args.content, true)?))
+                mcp.Tool.Result.text(std.json.encode(append_block(api, args, true)?))
             }
             "insert_block" => {
                 let args = call.decode<InsertBlockArgs>()?
-                mcp.Tool.Result.text(std.json.encode(insert_block(api, args.graph, args.target_uuid, args.uuid, args.content, args.sibling, args.before)?))
+                mcp.Tool.Result.text(std.json.encode(insert_block(api, args)?))
             }
             "update_block" => {
                 let args = call.decode<BlockContentArgs>()?
@@ -179,7 +179,7 @@ fn handle(api: Desktop, call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Cli
                 let made = if args.parent == "" {
                     create_top_page(api, args.graph, args.title, args.uuid)?
                 } else {
-                    create_sub_page(api, args.graph, args.parent, args.title, args.uuid)?
+                    create_sub_page(api, move args)?
                 }
                 mcp.Tool.Result.text(std.json.encode(made))
             }
