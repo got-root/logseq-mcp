@@ -23,27 +23,33 @@ or restart anyone's local service.
    ```
 
 3. Check the Release workflow and the resulting GitHub Release. It should
-   include notes from the changelog and three assets:
+   include notes from the changelog and four assets:
    - `logseq-mcp-vX.Y.Z-linux-x86_64.tar.gz`: executable and systemd unit.
+   - `logseq-mcp-vX.Y.Z-linux-aarch64.tar.gz`: executable and systemd unit for
+     64-bit Arm Linux.
    - `logseq-mcp-vX.Y.Z-macos-arm64.tar.gz`: executable for Apple Silicon
      running macOS 15 or later.
-   - `SHA256SUMS.txt`: checksums for both archives.
+   - `SHA256SUMS.txt`: checksums for all three archives.
 
 The release workflow checks that the tag is annotated, is on `main`'s
 history, and matches the version returned by the compiled server. The build
 embeds the manifest version so `server/discover` can report it at runtime.
-The release workflow runs the same validation as the PR workflow on native
-Linux x86-64 and macOS arm64 runners. The publish job waits for both builds
-and publishes their tested archives without rebuilding. Only that job can
-write repository contents. CI uses dummy credentials and never calls a live
-graph.
+The release workflow runs the same validation as the PR workflow natively on
+Linux x86-64, Linux aarch64, and macOS arm64 runners. PRs and pushes to `main`
+run it on Linux x86-64 only. To verify a PR on all three platforms before a
+release, add the `verify` label; later pushes to that PR keep
+the full matrix. These extra checks are not required for merging. Without the
+label, a platform-specific regression can first appear in a release build; a
+failed build blocks publishing. The publish job waits for all three builds and
+publishes their tested archives without rebuilding. Only that job can write
+repository contents. CI uses dummy credentials and never calls a live graph.
 
 ## Install or recover
 
 Download the archive for your platform and `SHA256SUMS.txt`. Run
 `shasum -a 256 <archive>` and compare the result with the entry for that
-filename before extracting it. If you downloaded both archives, verify them
-together with `shasum -a 256 -c SHA256SUMS.txt`.
+filename before extracting it. If you downloaded more than one archive, verify
+them together with `shasum -a 256 -c SHA256SUMS.txt`.
 
 On Linux, follow the [systemd runbook](deploy/README.md) for install and
 rollback. On macOS, follow [Run locally](README.md#run-locally), using the

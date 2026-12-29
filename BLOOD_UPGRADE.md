@@ -23,11 +23,14 @@ toolchain pin and `package.lock` move together.
    version. Update the version in the **Build and test** section of
    `README.md`.
 
-4. **Pin the CI setup action to the new release commit.** In
+4. **Pin the CI toolchain setup to the new release commit.** In
    `.github/workflows/ci.yml`, change the `setup-blood@<sha>` reference to the
    full commit SHA of the release tag and update its `# vX.Y.Z` comment. Take
    the 40-character SHA from the commit that the release tag points to; do not
-   use the short form.
+   use the short form. Change the `tools/install/install.sh` URL in the
+   **Install Blood (Linux aarch64)** step to the same commit. The upstream
+   setup action does not support Linux aarch64 hosts, so that release build
+   uses the installer instead; both must point at the same release.
 
 5. **Regenerate the lockfile.** Run `blood pkg update` and review the diff. The
    commit and `ref` of every `.Blood` dependency should move to the new tag.
@@ -75,6 +78,15 @@ toolchain pin and `package.lock` move together.
    Watch for new `advice`-level lint findings. They do not fail the run, but a
    new one that was not present on the previous toolchain is a signal that the
    linter changed behavior.
+
+9. **Verify all release platforms before the first release.** PR and `main`
+   CI runs verify Linux x86-64 only. Add the `verify` label to
+   the upgrade PR to also verify natively on Linux aarch64 and macOS arm64.
+   The Linux aarch64 build installs the compiler through the pinned installer
+   rather than the setup action, so this is the only way to exercise that
+   path before a release. Packaging and publishing run only on a tag; a failed
+   platform build blocks publishing. See [RELEASING.md](RELEASING.md) for
+   recovery.
 
 ## What moved between 0.0.25 and 0.0.26
 
