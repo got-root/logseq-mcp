@@ -407,8 +407,10 @@ fn env_port(name: str, default_port: u16) -> u16 needs { std.sys.Env } fails { A
 
 pub fn main() -> u8 {
     // The endpoint below is fixed to IPv4 loopback; ClientFetch does not follow redirects.
+    // ClientFetch needs a tls.Tls layer; tls.Disabled fails closed because the
+    // desktop API is plain HTTP on loopback.
     let loopback = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(loopback) } {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(loopback), tls.Disabled } {
         let token = std.sys.Env.var("LOGSEQ_TOKEN") ?? ""
         if token == "" {
             std.sys.Stdio.eprintln("logseq-mcp: LOGSEQ_TOKEN is required")

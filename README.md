@@ -5,7 +5,7 @@ lookup, search, and verified writes over modern Streamable HTTP.
 
 ## Build and test
 
-Use Blood `0.0.26`, Bash, and `jq`. Fetch the pinned packages once for a fresh
+Use Blood `0.0.27`, Bash, and `jq`. Fetch the pinned packages once for a fresh
 cache, then run the build script before the remaining checks:
 
 ```sh

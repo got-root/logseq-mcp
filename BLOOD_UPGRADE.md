@@ -47,10 +47,13 @@ toolchain pin and `package.lock` move together.
 
    Run it only after the lockfile has been regenerated; before that it stops
    with a lockfile error. Apply the rewrite only after the preview has been
-   reviewed:
+   reviewed. `--apply` refuses a dirty working tree, and step 5 has already
+   changed `package.lock`, so pass `--allow-dirty` or commit the lockfile
+   first. When the preview reports `0 files would change`, there is nothing
+   to apply:
 
    ```sh
-   blood rewrite --to <new> --from <old> --apply
+   blood rewrite --to <new> --from <old> --apply --allow-dirty
    ```
 
 7. **Verify the lockfile is stable.** Run `blood pkg fetch` and confirm it does
@@ -112,6 +115,57 @@ reach this server:
 - `??` checks its fallback against the widened join type. The server uses `??`
   in `src/main.blood` and `src/ops.blood`; the build and tests confirmed those
   call sites still compile and behave.
+
+## What moved between 0.0.26 and 0.0.27
+
+Release 0.0.27 requires two changes in this repository: root `Grant` entries
+must carry `source`, and the `http.ClientFetch` layer now needs a `tls.Tls`
+layer. The migration preview reported `0 files would change` and 9 notes,
+and the build, check, lint, and all 25 native tests passed on the new
+toolchain, with 0 lint findings as on 0.0.26.
+
+The toolchain pin, the README prerequisite, the CI action pin, the CI
+installer URL, and all seven locked dependencies moved to release commit
+`635fdfc3b31d20361847ba01d5da6d3fd8193937`. In `package.blood`, both remaining
+`Grant` entries gained `source: .Blood`. Because the server now names
+`tls.Disabled`, `tls` became a direct dependency,
+`Dep { name: "tls", source: .Blood, caps: [.Fs] }`, and the transitive
+`Grant { via: ["http", "tls"] }` was removed as 0.0.27 requires. The lockfile
+changed only commits, content hashes, and tags; no dependency edge,
+capability grant, or package version changed, and `blood pkg fetch` left it
+byte-identical. 0.0.26 rejects `Grant` entries with `source` and 0.0.27
+rejects them without it, so the manifest was edited in one step and
+`BLOOD_TOOLCHAIN=local blood pkg update` regenerated the lockfile.
+
+The source change adds `tls.Disabled` to the three `provide` sets that
+provide `http.ClientFetch`, in `src/main.blood`, `src/binary_tests.blood`,
+and `src/smoke_tests.blood`. The desktop endpoint is fixed to plain HTTP on
+IPv4 loopback, so the fail-closed layer fits. The `http.Client.Stub` provider
+in `src/smoke_tests.blood` did not need it.
+
+The compatibility review covered the published changes that could reach
+this server:
+
+- `mcp.DEFAULT_MAX_MESSAGE_BYTES` rose from 4 MiB to 16 MiB. `src/transport.blood`
+  uses it as the `/mcp` request body limit and answers HTTP 413 above it, so
+  that limit is now 16 MiB. The server takes the new default rather than
+  pinning the old limit; the next release notes should record the change.
+- `mcp.Tool`, `mcp.Tool.Call`, and `mcp.Tool.Result` gained fields, and
+  `output_schema` and `structured` changed type. The server builds each tool
+  from an input `mcp.Schema`, reads call fields without an exhaustive
+  pattern, and constructs results only with `Tool.Result.text` and
+  `Tool.Result.error`.
+- `http.ClientTls` and `tls.UnauditedStore` were removed and several `http`
+  and `tls.io` operations gained `needs { tls.Tls }`. The server uses none of
+  them; it calls the unchanged `http.Client` service.
+- The rewrite notes for `http.ReactorTlsHandshake.open` and
+  `http.DuplexShutdown.close` matched `std.sys.Signals.open` and its `close`
+  in `src/main.blood`, which are unrelated calls.
+- Mutated literal locals now settle as owned, `fork` can no longer use a
+  `provide` opened in its enclosing `scope`, and the repeat-fill constructors
+  require `std.Clone`. None needed an edit: the forked client in
+  `src/smoke_tests.blood` opens its own `provide` inside `run_probes`, and
+  `blood check` passed on the unchanged code.
 
 ## Sources
 

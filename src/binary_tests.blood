@@ -45,7 +45,7 @@ fn discover_compiled_binary() -> str
 
 test "compiled binary advertises the modern protocol and the requested release version" {
     let loopback = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    let (body, version) = provide { std.sys.Host, http.DnsLookup, http.ClientFetch(loopback) } {
+    let (body, version) = provide { std.sys.Host, http.DnsLookup, http.ClientFetch(loopback), tls.Disabled } {
         (discover_compiled_binary()?, std.sys.Env.var("LOGSEQ_MCP_EXPECTED_VERSION"))
     }
     let doc = std.json.Doc.parse(body)?
