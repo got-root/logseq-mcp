@@ -5,6 +5,7 @@ const MCP_FIXTURE_TOKEN: str = "fixture-client-token"
 const FIXTURE_GRAPH: str = "fixture://scratch"
 const FIXTURE_PAGE: str = "f013992c-f588-4be9-a4ca-4a675d6c13ac"
 const FIXTURE_NOTE: str = "95faf5d4-f1a6-48ab-82e8-aea58b96df36"
+const FIXTURE_TAG: str = "1f0e6a52-3c9b-4b7d-9a21-5c2f8d3e6b10"
 const FIXTURE_TEXT: str = "A \"quoted\" note\nwith Unicode: 日本語"
 const GRAPH_REPLY: str = r#"{"name":"Scratch","url":"fixture://scratch"}"#
 const OTHER_GRAPH_REPLY: str = r#"{"name":"Other","url":"fixture://other"}"#
@@ -269,12 +270,13 @@ test "modern HTTP discovers and calls tools without initialization and checks th
     assert number_field(catalog.root(), "id") == .Some(2u64)
     let .Some(result) = catalog.root().get("result") else { assert false; return }
     let .Some(tools) = result.get("tools") else { assert false; return }
-    assert tools.len() == 20
+    assert tools.len() == 23
     for name in [
         "active_graph", "get_page", "get_page_blocks", "get_block", "search",
+        "get_tag", "list_tags",
         "append_note", "append_block", "prepend_block", "insert_block", "update_block",
         "delete_block", "create_page", "move_page", "move_block", "rename_page",
-        "delete_page", "add_tag", "remove_tag", "set_property", "remove_property",
+        "delete_page", "create_tag", "add_tag", "remove_tag", "set_property", "remove_property",
     ] {
         let found = false
         let entries = tools.elems()
@@ -287,6 +289,43 @@ test "modern HTTP discovers and calls tools without initialization and checks th
     assert_tool_reply(replies[3], 4, PAGE_REPLY)?
     assert_tool_reply(replies[4], 5, "Active Logseq graph does not match", true)?
     assert_tool_reply(replies[5], 6, "Logseq page not found", true)?
+}
+
+test "every advertised schema requires the graph exactly once and keeps optional fields optional" {
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke([], [method_call(1, "tools/list")])? }
+    let catalog = std.json.Doc.parse(replies[0])?
+    let .Some(result) = catalog.root().get("result") else { std.r#test.fail_msg("tools/list returned no result"); return }
+    let .Some(tools) = result.get("tools") else { std.r#test.fail_msg("tools/list returned no tools"); return }
+    let graph = "graph"
+    let entries = tools.elems()
+    let seen = Vec.new<str>()
+    while entries.next(tools) is .Some(entry) {
+        let name = string_field(entry, "name") ?? "<unnamed>"
+        seen.push(name.clone())
+        if entry.get("inputSchema") is .Some(schema) {
+            // The one tool without arguments has neither properties nor a required list.
+            if name == "active_graph" {
+                std.r#test.assert_msg(schema.get("required") is .None && schema.get("properties") is .None, "active_graph advertises arguments")
+            } else if schema.get("required") is .Some(required) {
+                let listed = Vec.new<str>()
+                let requires_graph = false
+                for index in 0..required.len() {
+                    let .Some(item) = required.at(index) else { std.r#test.fail_msg("$name: unreadable required entry"); return }
+                    let value = item.as_str() ?? ""
+                    if value == graph { requires_graph = true }
+                    std.r#test.assert_msg(!listed.contains(value.clone()), "$name lists required field '$value' more than once")
+                    listed.push(value.clone())
+                }
+                std.r#test.assert_msg(requires_graph, "$name does not require the graph")
+                if name == "list_tags" {
+                    assert same_json(required, std.json.Doc.parse(r#"["graph"]"#)?.root())
+                    let .Some(properties) = schema.get("properties") else { std.r#test.fail_msg("list_tags has no properties"); return }
+                    std.r#test.assert_msg(properties.get("limit") is .Some(_), "list_tags does not advertise limit")
+                }
+            } else { std.r#test.fail_msg("$name has no required list") }
+        } else { std.r#test.fail_msg("$name has no input schema") }
+    }
+    assert seen.len() == 23
 }
 
 fn assert_rpc_error(response: http.Response, status: u16, code: i64) fails { std.json.Bad } {
@@ -565,4 +604,148 @@ test "tag and property mutations verify membership and preserve the value type" 
     assert_tool_reply(replies[1], 2, "Tag removed and verified")?
     assert_tool_reply(replies[2], 3, "Property set and verified")?
     assert_tool_reply(replies[3], 4, "Property removed and verified")?
+}
+
+// ---------- Native tag tools ----------
+
+const PERSON_TAG: str = "{\"id\":4,\"uuid\":\"$FIXTURE_TAG\",\"title\":\"Person\",\"ident\":\"user.class/Person\"}"
+const OTHER_TAG: str = "{\"id\":5,\"uuid\":\"2b9d7f30-5e21-4c8a-9f6b-3d4e5f6a7b81\",\"title\":\"Shared\",\"ident\":\"other.class/Shared\"}"
+const PERSON_RECEIPT: str = "{\"outcome\":\"verified\",\"tag\":$PERSON_TAG}"
+
+fn names_step(title: str, reply: str, status: u16 = 200) -> FixtureStep {
+    FixtureStep { method: "logseq.DB.getTagsByName", args: "[${std.json.encode(title)}]", reply: reply.clone(), status }
+}
+
+fn create_tag_step(title: str = "Person", reply: str = "null", status: u16 = 200) -> FixtureStep {
+    FixtureStep { method: "logseq.DB.createTag", args: "[${std.json.encode(title)},null]", reply: reply.clone(), status }
+}
+
+test "get_tag and list_tags distinguish native tags from ordinary pages and missing names" {
+    let two = "[$PERSON_TAG,$OTHER_TAG]"
+    let three = "[$PERSON_TAG,$OTHER_TAG,$PERSON_TAG]"
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [
+            graph_step(), names_step("Person", "[$PERSON_TAG]"), graph_step(),
+            graph_step(), names_step("Direct", "[]"), graph_step(), page_step("Direct"), graph_step(),
+            graph_step(), names_step("Missing", "null"), graph_step(), page_step("Missing", "null"), graph_step(),
+            graph_step(), names_step("Shared", two), graph_step(),
+            graph_step(),
+            graph_step(), desktop_step("logseq.DB.getAllTags", "[]", three), graph_step(),
+            graph_step(), desktop_step("logseq.DB.getAllTags", "[]", three), graph_step(),
+            graph_step(),
+            desktop_step("logseq.DB.getAllTags", "[]", r#"{"error":"MethodNotExist: db@getAllTags"}"#, 500),
+        ],
+        [
+            tool_call(1, "get_tag", r#"{"graph":"fixture://scratch","title":"Person"}"#),
+            tool_call(2, "get_tag", r#"{"graph":"fixture://scratch","title":"Direct"}"#),
+            tool_call(3, "get_tag", r#"{"graph":"fixture://scratch","title":"Missing"}"#),
+            tool_call(4, "get_tag", r#"{"graph":"fixture://scratch","title":"Shared"}"#),
+            tool_call(5, "get_tag", r#"{"graph":"fixture://other","title":"Person"}"#),
+            tool_call(6, "list_tags", r#"{"graph":"fixture://scratch"}"#),
+            tool_call(7, "list_tags", r#"{"graph":"fixture://scratch","limit":2}"#),
+            tool_call(8, "list_tags", r#"{"graph":"fixture://scratch","limit":0}"#),
+            tool_call(9, "list_tags", r#"{"graph":"fixture://scratch","limit":501}"#),
+            tool_call(10, "list_tags", r#"{"graph":"fixture://scratch","limit":5}"#),
+        ]
+    )? }
+    assert_tool_reply(replies[0], 1, "{\"status\":\"tag\",\"matches\":1,\"tag\":$PERSON_TAG,\"page_uuid\":null}")?
+    assert_tool_reply(replies[1], 2, "{\"status\":\"ordinary_page\",\"matches\":0,\"tag\":null,\"page_uuid\":\"$FIXTURE_PAGE\"}")?
+    assert_tool_reply(replies[2], 3, "{\"status\":\"missing\",\"matches\":0,\"tag\":null,\"page_uuid\":null}")?
+    assert_tool_reply(replies[3], 4, "{\"status\":\"ambiguous\",\"matches\":2,\"tag\":null,\"page_uuid\":null}")?
+    assert_tool_reply(replies[4], 5, "Active Logseq graph does not match", true)?
+    assert_tool_reply(replies[5], 6, "{\"total\":3,\"truncated\":false,\"tags\":$three}")?
+    assert_tool_reply(replies[6], 7, "{\"total\":3,\"truncated\":true,\"tags\":[$PERSON_TAG,$OTHER_TAG]}")?
+    assert_tool_reply(replies[7], 8, "Supply a limit from 1 to 500", true)?
+    assert_tool_reply(replies[8], 9, "Supply a limit from 1 to 500", true)?
+    assert_tool_reply(replies[9], 10, "MethodNotExist", true)?
+}
+
+test "create_tag verifies the native tag, retries without another write and rejects conflicts before writing" {
+    let args = "{\"graph\":\"$FIXTURE_GRAPH\",\"title\":\"Person\"}"
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [
+            graph_step(), names_step("Person", "[]"), graph_step(), page_step("Person", "null"), graph_step(),
+            create_tag_step(), graph_step(), names_step("Person", "[$PERSON_TAG]"), graph_step(),
+            graph_step(), names_step("Person", "[$PERSON_TAG]"), graph_step(),
+            graph_step(), names_step("person", "[$PERSON_TAG]"), graph_step(),
+            graph_step(), names_step("Direct", "[]"), graph_step(), page_step("Direct"),
+            graph_step(), names_step("Shared", "[$PERSON_TAG,$OTHER_TAG]"), graph_step(),
+        ],
+        [
+            tool_call(1, "create_tag", args),
+            tool_call(2, "create_tag", args),
+            tool_call(3, "create_tag", r#"{"graph":"fixture://scratch","title":"person"}"#),
+            tool_call(4, "create_tag", r#"{"graph":"fixture://scratch","title":"Direct"}"#),
+            tool_call(5, "create_tag", r#"{"graph":"fixture://scratch","title":"Shared"}"#),
+            tool_call(6, "create_tag", r#"{"graph":"fixture://scratch","title":"a/b"}"#),
+            tool_call(7, "create_tag", r#"{"graph":"fixture://scratch","title":"   "}"#),
+            tool_call(8, "create_tag", r#"{"graph":"fixture://scratch","title":" Person"}"#),
+        ]
+    )? }
+    let existing = "{\"outcome\":\"already_satisfied\",\"tag\":$PERSON_TAG}"
+    assert_tool_reply(replies[0], 1, PERSON_RECEIPT)?
+    assert_tool_reply(replies[1], 2, existing)?
+    assert_tool_reply(replies[2], 3, existing)?
+    assert_tool_reply(replies[3], 4, "rejected_before_write: an ordinary page named 'Direct' already exists", true)?
+    assert_tool_reply(replies[4], 5, "rejected_before_write: 2 native tags already share the name 'Shared'", true)?
+    assert_tool_reply(replies[5], 6, "rejected_before_write: tag title cannot contain '/'", true)?
+    assert_tool_reply(replies[6], 7, "rejected_before_write: tag title is required", true)?
+    assert_tool_reply(replies[7], 8, "rejected_before_write: tag title cannot start or end with whitespace", true)?
+}
+
+test "create_tag checks the graph at every step and never reports a switch as success" {
+    let args = "{\"graph\":\"$FIXTURE_GRAPH\",\"title\":\"Person\"}"
+    let other = "{\"graph\":\"fixture://other\",\"title\":\"Person\"}"
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [
+            graph_step(),
+            graph_step(), names_step("Person", "[]"), graph_step(), page_step("Person", "null"), graph_step(OTHER_GRAPH_REPLY),
+            graph_step(), names_step("Person", "[]"), graph_step(), page_step("Person", "null"), graph_step(),
+            create_tag_step(), graph_step(OTHER_GRAPH_REPLY),
+            graph_step(), names_step("Person", "[]"), graph_step(), page_step("Person", "null"), graph_step(),
+            create_tag_step(), graph_step(), names_step("Person", "[$PERSON_TAG]"), graph_step(OTHER_GRAPH_REPLY),
+        ],
+        [
+            tool_call(1, "create_tag", other),
+            tool_call(2, "create_tag", args),
+            tool_call(3, "create_tag", args),
+            tool_call(4, "create_tag", args),
+        ]
+    )? }
+    assert_tool_reply(replies[0], 1, "Active Logseq graph does not match", true)?
+    // The write step is not in the script here: a write after this switch would fail the fixture.
+    assert_tool_reply(replies[1], 2, "Active Logseq graph does not match", true)?
+    assert_tool_reply(replies[2], 3, "outcome_unknown", true)?
+    assert_tool_reply(replies[3], 4, "outcome_unknown", true)?
+}
+
+test "create_tag reports an unsupported API and never trusts a write that read-back cannot confirm" {
+    let args = "{\"graph\":\"$FIXTURE_GRAPH\",\"title\":\"Person\"}"
+    let missing_method = r#"{"error":"MethodNotExist: db@createTag"}"#
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [
+            graph_step(), names_step("Person", r#"{"error":"MethodNotExist: db@getTagsByName"}"#, 500),
+            graph_step(), names_step("Person", "[]"), graph_step(), page_step("Person", "null"), graph_step(),
+            create_tag_step("Person", missing_method, 500),
+            graph_step(), names_step("Person", "[]"), graph_step(), page_step("Person", "null"), graph_step(),
+            create_tag_step("Person", r#"{"error":"transaction failed"}"#, 500),
+            graph_step(), names_step("Person", "[]"), graph_step(), page_step("Person", "null"), graph_step(),
+            create_tag_step("Person", "null"), graph_step(), names_step("Person", "[]"), graph_step(),
+            graph_step(), names_step("Person", "[]"), graph_step(), page_step("Person", "null"), graph_step(),
+            create_tag_step("Person", "null"), graph_step(), names_step("Person", "unavailable", 503),
+        ],
+        [
+            tool_call(1, "create_tag", args),
+            tool_call(2, "create_tag", args),
+            tool_call(3, "create_tag", args),
+            tool_call(4, "create_tag", args),
+            tool_call(5, "create_tag", args),
+        ]
+    )? }
+    assert_tool_reply(replies[0], 1, "unsupported_api: this Logseq build does not expose logseq.DB.getTagsByName", true)?
+    assert_tool_reply(replies[0], 1, "Nothing was written", true)?
+    assert_tool_reply(replies[1], 2, "unsupported_api: this Logseq build does not expose logseq.DB.createTag", true)?
+    assert_tool_reply(replies[2], 3, "outcome_unknown: logseq.DB.createTag did not confirm the write (logseq.DB.createTag returned HTTP 500: transaction failed)", true)?
+    assert_tool_reply(replies[3], 4, "outcome_unknown: logseq.DB.createTag responded, but the new tag could not be verified (the new tag was not found under the requested title)", true)?
+    assert_tool_reply(replies[4], 5, "outcome_unknown: logseq.DB.createTag responded, but the new tag could not be verified (logseq.DB.getTagsByName returned HTTP 503)", true)?
 }

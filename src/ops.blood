@@ -630,3 +630,185 @@ fn resolve_block_uuid(api: Desktop, identity: str) -> str needs { http.Client } 
     let page = api.page(identity)?
     page_uuid(page)?
 }
+
+// ---------- Native tag lookup and creation ----------
+
+/// How an agent refers to a native tag. Tags are class pages; this leaves out their
+/// properties and hierarchy.
+@derive(std.Json)
+struct TagIdentity {
+    id: u64
+    uuid: str
+    title: str
+    ident: str = ""
+}
+
+@derive(std.Json)
+struct TagReceipt {
+    outcome: str
+    tag: TagIdentity
+}
+
+/// `status` is `tag`, `ambiguous` (several tags share the name), `ordinary_page` (a page
+/// with that title exists and is not a tag) or `missing`.
+@derive(std.Json)
+struct TagLookup {
+    status: str
+    matches: u64
+    tag: Option<TagIdentity>
+    page_uuid: Option<str>
+}
+
+@derive(std.Json)
+struct TagPage {
+    total: u64
+    truncated: bool
+    tags: Vec<TagIdentity>
+}
+
+fn tag_identity(node: std.json.DocNode) -> TagIdentity fails { ApiError } {
+    let .Some(id) = number_field(node, "id") else {
+        fail ApiError { message: "Logseq returned a tag without an entity ID" }
+    }
+    let .Some(uuid) = string_field(node, "uuid") else {
+        fail ApiError { message: "Logseq returned a tag without a UUID" }
+    }
+    let .Some(title) = string_field(node, "title") else {
+        fail ApiError { message: "Logseq returned a tag without a title" }
+    }
+    TagIdentity { id, uuid, title, ident: string_field(node, "ident") ?? "" }
+}
+
+fn tag_list(doc: std.json.Doc) -> Vec<TagIdentity> fails { ApiError } {
+    let tags = Vec.new<TagIdentity>()
+    let root = doc.root()
+    if root.is_null() { return tags }
+    if !root.is_array() {
+        fail ApiError { message: "Logseq did not return a list of tags" }
+    }
+    let entries = root.elems()
+    while entries.next(root) is .Some(entry) {
+        tags.push(tag_identity(entry)?)
+    }
+    tags
+}
+
+/// Every native tag whose name matches `title`, matched the way Logseq matches page names.
+/// `getTag` alone is not enough for this: when its ident lookup misses, it returns the first
+/// tag with that name and hides the rest.
+fn tags_by_name(api: Desktop, title: str) -> Vec<TagIdentity> needs { http.Client } fails { ApiError } {
+    let arg = std.json.encode(title)
+    tag_list(api.request("logseq.DB.getTagsByName", "[$arg]")?)?
+}
+
+fn read_tag(api: Desktop, graph: str, title: str) -> TagLookup needs { http.Client } fails { ApiError } {
+    if title.trim() == "" {
+        fail ApiError { message: "Tag title is required" }
+    }
+    api.require_graph(graph)?
+    let found = tags_by_name(api, title)?
+    api.require_graph(graph)?
+    let matches = found.len()
+    if matches == 1 { return TagLookup { status: "tag", matches, tag: .Some(found[0].clone()), page_uuid: .None } }
+    if matches > 1 { return TagLookup { status: "ambiguous", matches, tag: .None, page_uuid: .None } }
+    let page = page_exists(api, title)?
+    api.require_graph(graph)?
+    if page is .Some(uuid) {
+        return TagLookup { status: "ordinary_page", matches, tag: .None, page_uuid: .Some(move uuid) }
+    }
+    TagLookup { status: "missing", matches, tag: .None, page_uuid: .None }
+}
+
+fn list_tags(api: Desktop, graph: str, limit: u64) -> TagPage needs { http.Client } fails { ApiError } {
+    if limit == 0 || limit > 500 {
+        fail ApiError { message: "Supply a limit from 1 to 500" }
+    }
+    api.require_graph(graph)?
+    let doc = api.request("logseq.DB.getAllTags", "[]")?
+    api.require_graph(graph)?
+    let all = tag_list(doc)?
+    let total = all.len()
+    let shown = if total < limit { total } else { limit }
+    let tags = Vec.new<TagIdentity>()
+    for index in 0..shown {
+        tags.push(all[index].clone())
+    }
+    TagPage { total, truncated: total > limit, tags: move tags }
+}
+
+fn require_tag_title(title: str) fails { ApiError } {
+    let reason = if title.trim() == "" { "tag title is required" }
+        else if title.contains("/") { "tag title cannot contain '/'" }
+        else if title != title.trim() { "tag title cannot start or end with whitespace" }
+        else { "" }
+    if reason != "" {
+        fail ApiError { message: "rejected_before_write: $reason. Nothing was written." }
+    }
+}
+
+fn unsupported_tag_api(method: str, outcome: str) -> ApiError {
+    ApiError {
+        message: "unsupported_api: this Logseq build does not expose $method ($outcome). Nothing was written. Create the tag in the Logseq UI, then apply it with add_tag."
+    }
+}
+
+/// The name lookup that precedes every `create_tag` write. An unsupported method is
+/// reported as `unsupported_api` here, before anything can be written.
+fn tags_before_write(api: Desktop, title: str) -> Vec<TagIdentity> needs { http.Client } fails { ApiError } {
+    try {
+        tags_by_name(api, title)?
+    } catch {
+        ApiError { message } => {
+            if unsupported(message) { fail unsupported_tag_api("logseq.DB.getTagsByName", message) }
+            fail ApiError { message: move message }
+        }
+    }
+}
+
+/// Creates a native tag with Logseq's class-creation call and verifies it by name. A retry
+/// after any outcome finds the tag by name and returns it without writing again. The graph
+/// is checked before and after each step, but those checks are separate calls: a switch
+/// between the last check and the write is not detected.
+fn create_tag(api: Desktop, graph: str, title: str) -> TagReceipt needs { http.Client } fails { ApiError } {
+    require_tag_title(title)?
+    api.require_graph(graph)?
+    let existing = tags_before_write(api, title)?
+    api.require_graph(graph)?
+    let count = existing.len()
+    if count == 1 {
+        return TagReceipt { outcome: "already_satisfied", tag: existing[0].clone() }
+    }
+    if count > 1 {
+        fail ApiError {
+            message: "rejected_before_write: $count native tags already share the name '$title'. Nothing was written or converted."
+        }
+    }
+    if page_exists(api, title)? is .Some(_) {
+        fail ApiError {
+            message: "rejected_before_write: an ordinary page named '$title' already exists. Nothing was written or converted; create_tag does not turn a page into a tag."
+        }
+    }
+    let title_arg = std.json.encode(title)
+    api.require_graph(graph)?
+    let outcome = write_call(api, "logseq.DB.createTag", "[$title_arg,null]")
+    if outcome != "Logseq responded to the write." {
+        // Logseq refuses an unknown method before it invokes anything, so nothing was written.
+        if unsupported(outcome) { fail unsupported_tag_api("logseq.DB.createTag", outcome) }
+        fail ApiError {
+            message: "outcome_unknown: logseq.DB.createTag did not confirm the write ($outcome). A tag named '$title' may now exist in the graph. Run create_tag again with the same title and graph; an existing matching tag is returned without another write."
+        }
+    }
+    try {
+        api.require_graph(graph)?
+        let found = tags_by_name(api, title)?
+        api.require_graph(graph)?
+        if found.len() != 1 || found[0].title != title {
+            fail ApiError { message: "the new tag was not found under the requested title" }
+        }
+        TagReceipt { outcome: "verified", tag: found[0].clone() }
+    } catch {
+        ApiError { message } => fail ApiError {
+            message: "outcome_unknown: logseq.DB.createTag responded, but the new tag could not be verified ($message). A tag named '$title' may now exist in the graph. Run create_tag again with the same title and graph before writing anything else."
+        }
+    }
+}

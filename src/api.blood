@@ -15,7 +15,7 @@ struct Graph {
     url: str
 }
 
-fn Desktop.request(api: Desktop, method: str, args: str) -> std.json.Doc from {}
+fn Desktop.send(api: Desktop, method: str, args: str) -> http.ClientResponse
     needs { http.Client } fails { ApiError }
 {
     let method_json = std.json.encode(method)
@@ -28,20 +28,40 @@ fn Desktop.request(api: Desktop, method: str, args: str) -> std.json.Doc from {}
         .Ok(value) => move value,
         .Err(_) => fail ApiError { message: "Invalid Logseq authorization header" }
     }
-    let response = match try http.Client.execute(authorized) {
+    match try http.Client.execute(authorized) {
         .Ok(value) => move value,
         .Err(_) => fail ApiError { message: "$method desktop API request failed" }
     }
-    if !response.is_ok() {
-        fail ApiError { message: "$method returned HTTP ${response.status}" }
-    }
-    try {
+}
+
+/// Calls one desktop method. On a non-2xx status the failure message carries the reply's
+/// `error` text, which is how a caller tells an unknown method from a failed operation.
+fn Desktop.request(api: Desktop, method: str, args: str) -> std.json.Doc from {}
+    needs { http.Client } fails { ApiError }
+{
+    let response = api.send(method, args)?
+    let status = response.status
+    let doc = try {
         let doc = std.json.Doc.new()
         std.json.Doc.parse_bytes_into(mut doc, response.bytes())?
         move doc
     } catch {
-        std.json.Bad { .. } => fail ApiError { message: "$method did not return valid JSON" }
+        std.json.Bad { .. } => if status >= 200 && status < 300 {
+            fail ApiError { message: "$method did not return valid JSON" }
+        } else { std.json.Doc.new() }
     }
+    if status < 200 || status >= 300 {
+        let error = if doc.root().get("error") is .Some(found) { found.as_str() ?? "" } else { "" }
+        if error == "" { fail ApiError { message: "$method returned HTTP $status" } }
+        fail ApiError { message: "$method returned HTTP $status: $error" }
+    }
+    move doc
+}
+
+/// Whether a failed call means Logseq's HTTP server has no such method. These are its
+/// two refusals for an unknown `logseq.X.method`; both are raised before anything runs.
+fn unsupported(message: str) -> bool {
+    message.contains("MethodNotExist") || message.contains("No method found")
 }
 
 fn Desktop.graph(api: Desktop) -> Graph needs { http.Client } fails { ApiError } {
