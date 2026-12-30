@@ -162,11 +162,10 @@ fn response_text(response: http.Response) -> str {
     }
 }
 
-fn run_probes(port: u16, calls: Vec<McpProbe>, catalog: mcp.Catalog) -> Vec<str>
+fn run_probes(api: Desktop, calls: Vec<McpProbe>, catalog: mcp.Catalog) -> Vec<str>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.r#test.Asserts }
 {
     let loopback = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    let api = Desktop { endpoint: "http://127.0.0.1:$port/api", token: FIXTURE_TOKEN }
     let replies = Vec.new<str>()
     provide { http.DnsLookup, http.ClientFetch(loopback), McpHttp(api, MCP_FIXTURE_TOKEN, catalog), tls.Disabled } {
         for call in calls {
@@ -193,7 +192,8 @@ fn run_smoke(move steps: Vec<FixtureStep>, calls: Vec<McpProbe>) -> Vec<str>
     let result = scope {
         let client = fork {
             defer handle.shutdown()
-            run_probes(port, calls, catalog)
+            let api = Desktop { endpoint: "http://127.0.0.1:$port/api", token: FIXTURE_TOKEN }
+            run_probes(api, calls, catalog)
         }
         let served = provide {
             LogseqFixture(state), http.Exchange.FromApp, http.Ticker.None,
