@@ -607,6 +607,7 @@ test "tag and property mutations report receipts and preserve the value type" {
     let get_block = "logseq.Editor.getBlock"
     let get_tag = desktop_step("logseq.DB.getTag", r#"["Example"]"#, r#"{"id":4}"#)
     let get_property = desktop_step("logseq.Editor.getBlockProperty", property_key)
+    let property_read = "{\"id\":99,\"uuid\":\"$FIXTURE_TAG\",\"ident\":\"user.property/count\",\"value\":7,\":logseq.property/value\":7}"
     let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
         [
             graph_step(), get_tag.clone(), desktop_step(get_block, key, entity), graph_step(),
@@ -628,11 +629,11 @@ test "tag and property mutations report receipts and preserve the value type" {
             graph_step(), desktop_step(get_block, key, entity), graph_step(),
             get_property.clone(), graph_step(),
             desktop_step("logseq.Editor.upsertBlockProperty", "[\"$FIXTURE_NOTE\",\"user.property/count\",7,null]"),
-            graph_step(), desktop_step("logseq.Editor.getBlockProperty", property_key, "7"), graph_step(),
+            graph_step(), desktop_step("logseq.Editor.getBlockProperty", property_key, property_read), graph_step(),
             graph_step(), desktop_step(get_block, key, entity), graph_step(),
-            desktop_step("logseq.Editor.getBlockProperty", property_key, "7"), graph_step(),
+            desktop_step("logseq.Editor.getBlockProperty", property_key, property_read), graph_step(),
             graph_step(), desktop_step(get_block, key, entity), graph_step(),
-            desktop_step("logseq.Editor.getBlockProperty", property_key, "7"), graph_step(),
+            desktop_step("logseq.Editor.getBlockProperty", property_key, property_read), graph_step(),
             desktop_step("logseq.Editor.removeBlockProperty", property_key),
             graph_step(), desktop_step(get_block, key, entity), get_property.clone(), graph_step(),
             graph_step(), desktop_step(get_block, key, entity), graph_step(), get_property.clone(), graph_step(),
@@ -1019,4 +1020,49 @@ test "writes refuse a target that is in Recycle before writing" {
     assert_tool_reply(replies[5], 6, "rejected_before_write: page $FIXTURE_PAGE $why", true)?
     assert_tool_reply(replies[6], 7, "rejected_before_write: block $FIXTURE_PAGE $why", true)?
     assert_tool_reply(replies[7], 8, "rejected_before_write: block $FIXTURE_PAGE $why", true)?
+}
+
+test "string property envelopes keep their value type" {
+    let property_key = "[\"$FIXTURE_NOTE\",\"name\"]"
+    let block = "{\"uuid\":\"$FIXTURE_NOTE\",\"tags\":[]}"
+    let wrapped = "{\"id\":100,\"uuid\":\"$FIXTURE_TAG\",\"ident\":\"plugin.property._test_plugin/name\",\"title\":\"hello\",\"rawTitle\":\"hello\",\"value\":\"hello\",\"content\":\"hello\",\"fullTitle\":\"hello\"}"
+    let args = "{\"graph\":\"$FIXTURE_GRAPH\",\"identity\":\"$FIXTURE_NOTE\",\"key\":\"name\",\"value\":\"hello\"}"
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [
+            graph_step(), desktop_step("logseq.Editor.getBlock", "[\"$FIXTURE_NOTE\"]", block), graph_step(),
+            desktop_step("logseq.Editor.getBlockProperty", property_key), graph_step(),
+            desktop_step("logseq.Editor.upsertBlockProperty", "[\"$FIXTURE_NOTE\",\"name\",\"hello\",null]"),
+            graph_step(), desktop_step("logseq.Editor.getBlockProperty", property_key, wrapped), graph_step(),
+            graph_step(), desktop_step("logseq.Editor.getBlock", "[\"$FIXTURE_NOTE\"]", block), graph_step(),
+            desktop_step("logseq.Editor.getBlockProperty", property_key, wrapped), graph_step(),
+        ],
+        [
+            tool_call(1, "set_property", args),
+            tool_call(2, "set_property", args),
+        ]
+    )? }
+    assert_tool_reply(replies[0], 1, "{\"outcome\":\"verified\"}")?
+    assert_tool_reply(replies[1], 2, "{\"outcome\":\"already_satisfied\",\"note\":\"the property already holds that value\"}")?
+}
+
+test "raw property values remain comparable" {
+    let property_key = "[\"$FIXTURE_NOTE\",\"flag\"]"
+    let block = "{\"uuid\":\"$FIXTURE_NOTE\",\"tags\":[]}"
+    let args = "{\"graph\":\"$FIXTURE_GRAPH\",\"identity\":\"$FIXTURE_NOTE\",\"key\":\"flag\",\"value\":true}"
+    let replies = provide { std.sys.Host, std.tasks.PoolTasks } { run_smoke(
+        [
+            graph_step(), desktop_step("logseq.Editor.getBlock", "[\"$FIXTURE_NOTE\"]", block), graph_step(),
+            desktop_step("logseq.Editor.getBlockProperty", property_key), graph_step(),
+            desktop_step("logseq.Editor.upsertBlockProperty", "[\"$FIXTURE_NOTE\",\"flag\",true,null]"),
+            graph_step(), desktop_step("logseq.Editor.getBlockProperty", property_key, "true"), graph_step(),
+            graph_step(), desktop_step("logseq.Editor.getBlock", "[\"$FIXTURE_NOTE\"]", block), graph_step(),
+            desktop_step("logseq.Editor.getBlockProperty", property_key, "true"), graph_step(),
+        ],
+        [
+            tool_call(1, "set_property", args),
+            tool_call(2, "set_property", args),
+        ]
+    )? }
+    assert_tool_reply(replies[0], 1, "{\"outcome\":\"verified\"}")?
+    assert_tool_reply(replies[1], 2, "{\"outcome\":\"already_satisfied\",\"note\":\"the property already holds that value\"}")?
 }
