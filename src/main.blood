@@ -111,6 +111,15 @@ struct TagArgs {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+struct ListPagesArgs {
+    graph: str
+    filter: str = ""
+    limit: u64 = 100
+    cursor: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 struct TagTitleArgs {
     graph: str
     title: str
@@ -172,6 +181,10 @@ fn handle(api: Desktop, call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Cli
                 let args = call.decode<ListTagsArgs>()?
                 mcp.Tool.Result.text(std.json.encode(list_tags(api, args.graph, args.limit)?))
             }
+            "list_pages" => {
+                let args = call.decode<ListPagesArgs>()?
+                mcp.Tool.Result.text(std.json.encode(list_pages(api, args)?))
+            }
             "append_note" => {
                 let args = call.decode<AppendArgs>()?
                 mcp.Tool.Result.text(std.json.encode(append_note(api, args)?))
@@ -194,7 +207,7 @@ fn handle(api: Desktop, call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Cli
             }
             "delete_block" => {
                 let args = call.decode<BlockArgs>()?
-                mcp.Tool.Result.text(delete_block(api, args.graph, args.uuid)?)
+                mcp.Tool.Result.text(std.json.encode(delete_block(api, args.graph, args.uuid)?))
             }
             "create_page" => {
                 let args = call.decode<CreatePageArgs>()?
@@ -215,7 +228,7 @@ fn handle(api: Desktop, call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Cli
             }
             "delete_page" => {
                 let args = call.decode<IdentityArgs>()?
-                mcp.Tool.Result.text(delete_page(api, args.graph, args.identity)?)
+                mcp.Tool.Result.text(std.json.encode(delete_page(api, args.graph, args.identity)?))
             }
             "rename_page" => {
                 let args = call.decode<RenameArgs>()?
@@ -223,7 +236,7 @@ fn handle(api: Desktop, call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Cli
             }
             "add_tag" => {
                 let args = call.decode<TagArgs>()?
-                mcp.Tool.Result.text(add_tag(api, args.graph, args.identity, args.tag)?)
+                mcp.Tool.Result.text(std.json.encode(add_tag(api, args.graph, args.identity, args.tag)?))
             }
             "create_tag" => {
                 let args = call.decode<TagTitleArgs>()?
@@ -231,15 +244,15 @@ fn handle(api: Desktop, call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Cli
             }
             "remove_tag" => {
                 let args = call.decode<TagArgs>()?
-                mcp.Tool.Result.text(remove_tag(api, args.graph, args.identity, args.tag)?)
+                mcp.Tool.Result.text(std.json.encode(remove_tag(api, args.graph, args.identity, args.tag)?))
             }
             "set_property" => {
                 let args = call.decode<PropertyArgs>()?
-                mcp.Tool.Result.text(set_property(api, args.graph, args.identity, args.key, args.value)?)
+                mcp.Tool.Result.text(std.json.encode(set_property(api, args.graph, args.identity, args.key, args.value)?))
             }
             "remove_property" => {
                 let args = call.decode<RemovePropertyArgs>()?
-                mcp.Tool.Result.text(remove_property(api, args.graph, args.identity, args.key)?)
+                mcp.Tool.Result.text(std.json.encode(remove_property(api, args.graph, args.identity, args.key)?))
             }
             _ => mcp.Tool.Result.error("Unknown tool")
         }
@@ -285,63 +298,67 @@ fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec { name: "list_tags", write: false,
             description: "List native tags in the graph, up to `limit`. The order is Logseq's and is not stable across calls, so use get_tag to resolve one name.",
             fields: r#""limit":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum tags to return"}"#, required: r#""graph""# },
+        ToolSpec { name: "list_pages", write: false,
+            description: "List the pages of the graph in title order, up to `limit`, continuing after `cursor`. `filter` matches any part of a title, ignoring case for ASCII letters. Entries say whether Logseq classifies the page as a tag or a property. Reads the whole page set on every call, so a very large graph cannot be listed.",
+            fields: r#""filter":{"type":"string","description":"Text to find anywhere in a page title"},"limit":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum pages to return"},"cursor":{"type":"string","description":"The `next_cursor` from the previous call"}"#,
+            required: r#""graph""# },
         ToolSpec { name: "append_note", write: true,
-            description: "Append and verify a note on an existing page. Reuse its UUID for retries.",
+            description: "Append a note to an existing page using a UUID you supply, and verify it by UUID, content and parent. Reuse the same UUID to retry. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""page_uuid":{"type":"string"},"note_uuid":{"type":"string"},"text":{"type":"string"}"#,
             required: r#""graph","page_uuid","note_uuid","text""# },
         ToolSpec { name: "append_block", write: true,
-            description: "Append a block to an existing page and verify its UUID, content and parent.",
+            description: "Append a block to an existing page and verify its UUID, content and parent. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""page":{"type":"string"},"uuid":{"type":"string"},"content":{"type":"string"}"#,
             required: r#""graph","page","uuid","content""# },
         ToolSpec { name: "prepend_block", write: true,
-            description: "Prepend a block to an existing page and verify its UUID, content and parent.",
+            description: "Prepend a block to an existing page and verify its UUID, content and parent. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""page":{"type":"string"},"uuid":{"type":"string"},"content":{"type":"string"}"#,
             required: r#""graph","page","uuid","content""# },
         ToolSpec { name: "insert_block", write: true,
-            description: "Insert a block next to a target block, or as its child, and verify it by UUID and content.",
+            description: "Insert a block next to a target block, or as its child, and verify it by UUID, content and parent. Its position relative to the target is not verified. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""target_uuid":{"type":"string"},"uuid":{"type":"string","description":"UUID for the new block"},"content":{"type":"string"},"sibling":{"type":"boolean","description":"Insert beside the target rather than as its child"},"before":{"type":"boolean","description":"Insert before rather than after"}"#,
             required: r#""graph","target_uuid","uuid","content""# },
         ToolSpec { name: "update_block", write: true,
-            description: "Replace the content of a block and verify the new content.",
+            description: "Replace the content of a block and verify the new content. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""uuid":{"type":"string"},"content":{"type":"string"}"#, required: r#""graph","uuid","content""# },
         ToolSpec { name: "delete_block", write: true,
-            description: "Delete a block and verify that it no longer exists.",
+            description: "Delete a block. Logseq may move it to Recycle, where it still exists under its UUID; the receipt says so in `note`. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""uuid":{"type":"string"}"#, required: r#""graph","uuid""# },
         ToolSpec { name: "create_page", write: true,
-            description: "Create a page with a UUID you supply. With `parent`, it is created as a sub-page of that page. Without it, the page is top-level.",
+            description: "Create a page with a UUID you supply. With `parent`, it is created as a sub-page of that page; without it, the page is top-level. A title held by a page in Recycle is refused. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""title":{"type":"string"},"uuid":{"type":"string","description":"UUID for the new page"},"parent":{"type":"string","description":"Parent page title or UUID"}"#,
             required: r#""graph","title","uuid""# },
         ToolSpec { name: "move_page", write: true,
-            description: "Move a page under another page and verify the new parent.",
+            description: "Move a page under another page and verify the new parent. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""source_uuid":{"type":"string","description":"UUID of the page to move"},"target_uuid":{"type":"string","description":"UUID of the new parent page"}"#,
             required: r#""graph","source_uuid","target_uuid""# },
         ToolSpec { name: "move_block", write: true,
-            description: "Move an ordinary block below a target block or page and verify its new parent.",
+            description: "Move an ordinary block under a target block or page and verify its new parent. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""source_uuid":{"type":"string"},"target_uuid":{"type":"string"}"#,
             required: r#""graph","source_uuid","target_uuid""# },
         ToolSpec { name: "rename_page", write: true,
-            description: "Rename a page and verify it resolves under the new title.",
+            description: "Rename a page and verify it resolves under the new title. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""identity":{"type":"string","description":"Page title or UUID"},"title":{"type":"string","description":"New title"}"#,
             required: r#""graph","identity","title""# },
         ToolSpec { name: "delete_page", write: true,
-            description: "Delete a page and verify that it no longer exists.",
+            description: "Delete a page. Logseq may move it to Recycle, where it still exists under its UUID and keeps its title; the receipt says so in `note`. This tool does not purge. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""identity":{"type":"string","description":"Page UUID"}"#, required: r#""graph","identity""# },
         ToolSpec { name: "create_tag", write: true,
-            description: "Create a native tag and verify it by read-back. A matching existing tag is returned without another write; an ordinary page with the same title, or an ambiguous name, is a conflict. Safe to retry with the same title.",
+            description: "Create a native tag and verify it by read-back. A matching existing tag is returned without another write; an ordinary page with the same title, or an ambiguous name, is a conflict. Safe to retry with the same title. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""title":{"type":"string","description":"Tag title. Cannot be empty or contain '/'"}"#, required: r#""graph","title""# },
         ToolSpec { name: "add_tag", write: true,
-            description: "Add a tag to a page or block and verify it is present.",
+            description: "Add an existing native tag to a page or block and verify it is present in the native `tags` field. Create the tag with create_tag first. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""identity":{"type":"string","description":"Page title, page UUID, or block UUID"},"tag":{"type":"string"}"#,
             required: r#""graph","identity","tag""# },
         ToolSpec { name: "remove_tag", write: true,
-            description: "Remove a tag from a page or block and verify it is gone.",
+            description: "Remove a native tag from a page or block and verify it is gone. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""identity":{"type":"string"},"tag":{"type":"string"}"#, required: r#""graph","identity","tag""# },
         ToolSpec { name: "set_property", write: true,
-            description: "Set a property on a page or block using the property's Logseq value type, then verify it.",
+            description: "Set a property on a page or block using the property's Logseq value type, then verify it. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""identity":{"type":"string"},"key":{"type":"string"},"value":{}"#,
             required: r#""graph","identity","key","value""# },
         ToolSpec { name: "remove_property", write: true,
-            description: "Remove a property from a page or block and verify it is gone.",
+            description: "Remove a property from a page or block and verify it is gone. Returns a receipt whose `outcome` is `verified`, `already_satisfied` or `not_applied`.",
             fields: r#""identity":{"type":"string"},"key":{"type":"string"}"#, required: r#""graph","identity","key""# },
     ]
 }
