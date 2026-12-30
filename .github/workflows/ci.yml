@@ -29,8 +29,7 @@ jobs:
       - name: Select the verification matrix
         id: select
         env:
-          ALL_PLATFORMS: '{"include":[{"runner":"ubuntu-24.04","platform":"linux-x86_64","setup":"action"},{"runner":"ubuntu-24.04-arm","platform":"linux-aarch64","setup":"installer"},{"runner":"macos-15","platform":"macos-arm64","setup":"action"}]}'
-          LINUX_ONLY: '{"include":[{"runner":"ubuntu-24.04","platform":"linux-x86_64","setup":"action"}]}'
+          ALL_PLATFORMS: '{"include":[{"runner":"ubuntu-24.04","platform":"linux-x86_64","setup":"action","checksum":"82ed42072d958476ee5da1619366bcc6bff06cc567eb1403e83be3b03a21dd03"},{"runner":"ubuntu-24.04-arm","platform":"linux-aarch64","setup":"installer","checksum":"6dadcfe592c04b1ac4cbb3175cf4388a61e01359ce699164a2ddf441a50d36db"},{"runner":"macos-15","platform":"macos-arm64","setup":"action","checksum":"d6629cdfda5a490e4290e8cba9641c12fe50c7a821689462fc76a1b83ade4c82"}]}'
           IS_RELEASE: ${{ inputs.release }}
           IS_LABELED: ${{ github.event.action == 'labeled' }}
           ADDED_LABEL: ${{ github.event.label.name }}
@@ -39,12 +38,25 @@ jobs:
           set -euo pipefail
           # An unrelated label must not start a redundant verification run.
           if [[ "$IS_LABELED" == true && "$ADDED_LABEL" != verify ]]; then
-            echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
-          elif [[ "$IS_RELEASE" == true || "$HAS_LABEL" == true ]]; then
-            printf 'matrix=%s\n' "$ALL_PLATFORMS" >> "$GITHUB_OUTPUT"
+            matrix='{"include":[]}'
           else
-            printf 'matrix=%s\n' "$LINUX_ONLY" >> "$GITHUB_OUTPUT"
+            matrix=$(jq -ce '
+              if (.include | length) == 0 then error("no platforms")
+              elif (all(.include[]; (.checksum // "") | test("^[0-9a-f]{64}$")) | not) then
+                error("every platform needs a SHA256 checksum")
+              else .
+              end
+            ' <<< "$ALL_PLATFORMS")
+            if [[ "$IS_RELEASE" != true && "$HAS_LABEL" != true ]]; then
+              matrix=$(jq -ce '
+                {include: [.include[] | select(.platform == "linux-x86_64")]}
+                | if (.include | length) == 1 then .
+                  else error("expected exactly one linux-x86_64 platform")
+                  end
+              ' <<< "$matrix")
+            fi
           fi
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
 
   verify:
     name: Verify (${{ matrix.platform }})
@@ -117,17 +129,20 @@ jobs:
       - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
         if: matrix.setup == 'action'
 
+      # Keep the version and matrix checksums in sync when updating Task.
+      - name: Install Task
+        uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
+        with:
+          version: 3.55.0
+          checksum: ${{ matrix.checksum }}
+
       - name: Fetch locked packages
         run: |
-          blood pkg fetch
+          task fetch
           git diff --exit-code -- package.lock
 
       - name: Build, check, lint, and test
-        run: |
-          bash scripts/build.sh
-          blood --frozen check
-          blood --frozen lint
-          blood --frozen test --skip-tag live --skip-tag live-cleanup --engine native --timeout 20
+        run: task verify
 
       - name: Verify systemd unit against the build
         if: runner.os == 'Linux'

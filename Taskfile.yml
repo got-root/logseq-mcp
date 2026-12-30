@@ -1,0 +1,60 @@
+version: '3'
+
+tasks:
+  default:
+    desc: Build, check, lint, and run the native test suite
+    cmds:
+      - task: verify
+
+  fetch:
+    desc: Fetch the locked Blood packages
+    cmds:
+      - blood pkg fetch
+
+  build:
+    desc: Generate the server version and build build/logseq-mcp
+    run: once
+    cmds:
+      - bash scripts/build.sh
+
+  check:
+    desc: Typecheck and ownership-check the server
+    deps: [build]
+    cmds:
+      - blood --frozen check
+
+  lint:
+    desc: Run Blood soundness, style, and dead-code lints
+    deps: [build]
+    cmds:
+      - blood --frozen lint
+
+  test:
+    desc: Run the native test suite without live tests
+    deps: [build]
+    cmds:
+      - blood --frozen test --skip-tag live --skip-tag live-cleanup --engine native --timeout 20 {{.CLI_ARGS}}
+
+  test-list:
+    desc: List the selected non-live tests without running them
+    deps: [build]
+    cmds:
+      - blood --frozen test --skip-tag live --skip-tag live-cleanup --list {{.CLI_ARGS}}
+
+  verify:
+    desc: Build, check, lint, and test
+    cmds:
+      - task: build
+      - task: check
+      - task: lint
+      - task: test
+
+  live-test:
+    desc: Run the opt-in live suite against a disposable Logseq graph
+    cmds:
+      - bash scripts/live-tests.sh {{.CLI_ARGS}}
+
+  clean:
+    desc: Remove generated build output
+    cmds:
+      - rm -f build/logseq-mcp src/server_version.generated.blood

@@ -5,19 +5,37 @@ lookup, search, and verified writes over modern Streamable HTTP.
 
 ## Build and test
 
-Use Blood `0.0.28`, Bash, and `jq`. Fetch the pinned packages once for a fresh
-cache, then run the build script before the remaining checks:
+Use Blood `0.0.28`, Bash, `jq`, and Task. Fetch the pinned packages once for a
+fresh cache, then run the helper:
 
 ```sh
-blood pkg fetch
-bash scripts/build.sh
-blood --frozen check
-blood --frozen lint
-blood --frozen test --skip-tag live --skip-tag live-cleanup --engine native --timeout 20
+task fetch
+task verify
+```
+
+`task verify` runs the build script, `blood --frozen check`,
+`blood --frozen lint`, and the non-live native test suite in that order. Run
+`task --list` for the individual `build`, `check`, `lint`, `test`, `test-list`,
+and `clean` tasks. Extra arguments after `--` reach `blood test`, for example:
+
+```sh
+task test -- --show-output
+task test -- -k 'property' --show-output
+```
+
+Use `task test-list` to list the selected tests without running them. It omits
+the execution-only `--engine` and `--timeout` options, which Blood rejects
+together with `--list`:
+
+```sh
+task test-list
+task test-list -- -k 'property'
 ```
 
 The build script embeds the `package.blood` version in the executable through
 a generated Blood source file. Re-run it after changing the manifest version.
+`task build` runs the script, and the `check`, `lint`, `test`, and `test-list`
+tasks depend on it so they do not use a stale generated file or executable.
 
 The native Blood tests exercise the HTTP handler and use a loopback fixture for
 the desktop API. One test launches `build/logseq-mcp` and checks discovery over
@@ -36,11 +54,12 @@ Set `LOGSEQ_LIVE_GRAPH` to the exact `url` returned by `active_graph` and
 Then run:
 
 ```sh
-bash scripts/live-tests.sh
+task live-test
 ```
 
-The wrapper generates a `LOGSEQ_LIVE_RUN` identifier, runs the live tests, and
-then runs the `live-cleanup` test even if the live suite fails. Cleanup uses
+The task calls `scripts/live-tests.sh`. The wrapper generates a
+`LOGSEQ_LIVE_RUN` identifier, runs the live tests, and then runs the
+`live-cleanup` test even if the live suite fails. Cleanup uses
 MCP tools to delete the pages, tags and property definitions created by that
 run. Ordinary pages go to Recycle, where Logseq keeps them; tag and property
 pages are hard-retracted. Pages already in Recycle are left there. Empty
@@ -52,11 +71,11 @@ the wrapper is interrupted, or cleanup fails, test artifacts can remain.
 To clean a run manually, set the same `LOGSEQ_LIVE_RUN` and run
 `blood --frozen test --tag live-cleanup --engine native --timeout 120`.
 
-Extra arguments are passed to the live test command, for example:
+Extra arguments after `--` are passed to the live test command, for example:
 
 ```sh
-bash scripts/live-tests.sh --show-output
-bash scripts/live-tests.sh -k 'property writes' --show-output
+task live-test -- --show-output
+task live-test -- -k 'property writes' --show-output
 ```
 
 The live tests fail if only one of `LOGSEQ_LIVE_GRAPH` and `LOGSEQ_LIVE_TOKEN`
