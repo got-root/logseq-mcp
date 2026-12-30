@@ -782,6 +782,19 @@ fn property_value(api: Desktop, uuid: str, key: str) -> std.json.Value needs { h
     let arg = std.json.encode(uuid)
     let key_arg = std.json.encode(key)
     let doc = api.request("logseq.Editor.getBlockProperty", "[$arg,$key_arg]")?
+    // A DB graph returns a property entity for a value that is present. Numbers
+    // carry {"id":...,"uuid":...,"ident":...,"value":7,":logseq.property/value":7};
+    // strings carry those fields plus title/rawTitle/content and may omit
+    // :logseq.property/value. Callers compare the value itself, so unwrap the
+    // envelope. A missing property is JSON null and stays null.
+    let root = doc.root()
+    if root.is_object() && string_field(root, "ident") is .Some(_)
+        && (root.get(":logseq.property/value") is .Some(_)
+            || root.get("uuid") is .Some(_)
+            || root.get("title") is .Some(_))
+    {
+        if root.get("value") is .Some(value) { return value.to_value() }
+    }
     doc.to_value()
 }
 
