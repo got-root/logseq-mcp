@@ -1,0 +1,862 @@
+namespace logseq_mcp
+
+// Live checks are opt-in through LOGSEQ_LIVE_GRAPH and LOGSEQ_LIVE_TOKEN.
+// They use the same MCP handler as the fixture tests, but a real desktop API.
+struct LiveConfig {
+    graph: str
+    token: str
+    port: u16
+}
+
+struct ToolReply {
+    text: str
+    is_error: bool
+}
+
+struct LivePage {
+    uuid: str
+    title: str
+}
+
+fn live_config() -> LiveConfig needs { std.sys.Env, std.r#test.Asserts } fails { ApiError } {
+    let graph = std.sys.Env.var("LOGSEQ_LIVE_GRAPH") ?? ""
+    let token = std.sys.Env.var("LOGSEQ_LIVE_TOKEN") ?? ""
+    if graph == "" && token == "" {
+        std.r#test.skip("Set LOGSEQ_LIVE_GRAPH and LOGSEQ_LIVE_TOKEN to run live Logseq checks")
+    } else if graph == "" || token == "" {
+        std.r#test.fail_msg("Set both LOGSEQ_LIVE_GRAPH and LOGSEQ_LIVE_TOKEN, or neither")
+    }
+    let port = env_port("LOGSEQ_LIVE_PORT", 12315)?
+    LiveConfig { graph: move graph, token: move token, port }
+}
+
+fn valid_run_id(value: str) -> bool {
+    if !value.starts_with("live-mcp-") || value.len() < 20 { return false }
+    for index in 0..value.len() {
+        let b = value.byte(index)
+        let lower = b >= 97 && b <= 122
+        let digit = b >= 48 && b <= 57
+        if !lower && !digit && b != 45 { return false }
+    }
+    true
+}
+
+fn live_run_id() -> str needs { std.sys.Env, std.r#test.Asserts } {
+    let run = std.sys.Env.var("LOGSEQ_LIVE_RUN") ?? ""
+    if run == "" {
+        std.r#test.skip("Set LOGSEQ_LIVE_RUN to run live cleanup")
+        return ""
+    }
+    if !valid_run_id(run) {
+        std.r#test.fail_msg("LOGSEQ_LIVE_RUN must be a safe live-mcp-... identifier")
+        return ""
+    }
+    run
+}
+
+fn live_prefix(label: str) -> str needs { std.sys.Env, std.sys.Random } fails { ApiError } {
+    let run = std.sys.Env.var("LOGSEQ_LIVE_RUN") ?? ""
+    if run != "" {
+        if !valid_run_id(run) {
+            fail ApiError { message: "LOGSEQ_LIVE_RUN must start with 'live-mcp-' and contain only lowercase letters, digits and hyphens" }
+        }
+        return "${run}-${label}"
+    }
+    let bytes = try { std.sys.Random.bytes(6)? } catch {
+        std.os.Errno { .. } => fail ApiError { message: "Could not generate a live test name" }
+    }
+    "live${std.enc.hex_str(bytes)}-${label}"
+}
+
+fn live_uuid() -> str needs { std.sys.Random } fails { ApiError } {
+    let bytes = try { std.sys.Random.bytes(16)? } catch {
+        std.os.Errno { .. } => fail ApiError { message: "Could not generate a live test UUID" }
+    }
+    let hex = std.enc.hex_str(bytes)
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+fn run_live(live: LiveConfig, calls: Vec<McpProbe>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.r#test.Asserts }
+    fails { mcp.Error }
+{
+    let catalog = tool_catalog()?
+    let api = Desktop { endpoint: "http://127.0.0.1:${live.port}/api", token: live.token.clone() }
+    run_probes(api, calls, catalog)
+}
+
+fn tool_reply(line: str, id: u64) -> ToolReply needs { std.r#test.Asserts } {
+    let doc = try {
+        let doc = std.json.Doc.parse(line)?
+        move doc
+    } catch {
+        std.json.Bad { .. } => {
+            std.r#test.fail_msg("Request ${id} returned non-JSON: ${line}")
+            return ToolReply { text: line.clone(), is_error: true }
+        }
+    }
+    if number_field(doc.root(), "id") != .Some(id) {
+        std.r#test.fail_msg("Request ${id} returned the wrong response id: ${line}")
+        return ToolReply { text: line.clone(), is_error: true }
+    }
+    let .Some(result) = doc.root().get("result") else {
+        std.r#test.fail_msg("Request ${id} returned no result: ${line}")
+        return ToolReply { text: line.clone(), is_error: true }
+    }
+    let .Some(content) = result.get("content") else {
+        std.r#test.fail_msg("Request ${id} returned no content: ${line}")
+        return ToolReply { text: line.clone(), is_error: true }
+    }
+    let .Some(first) = content.at(0) else {
+        std.r#test.fail_msg("Request ${id} returned empty content: ${line}")
+        return ToolReply { text: line.clone(), is_error: true }
+    }
+    let text = string_field(first, "text") ?? ""
+    let is_error = if result.get("isError") is .Some(flag) { flag.as_bool() == .Some(true) } else { false }
+    ToolReply { text: move text, is_error }
+}
+
+fn tool_json(reply: ToolReply) -> std.json.Doc from {} needs { std.r#test.Asserts } {
+    if reply.is_error {
+        std.r#test.fail_msg("Expected a successful tool result, got an error: ${reply.text}")
+        return std.json.Doc.new()
+    }
+    let doc = std.json.Doc.new()
+    try {
+        std.json.Doc.parse_bytes_into(mut doc, std.bytes.of_str(reply.text))?
+    } catch {
+        std.json.Bad { .. } => {
+            std.r#test.fail_msg("Tool result is not JSON: ${reply.text}")
+            return std.json.Doc.new()
+        }
+    }
+    move doc
+}
+
+fn assert_receipt(reply: ToolReply, outcome: str) -> std.json.Doc from {} needs { std.r#test.Asserts } {
+    let doc = tool_json(reply)
+    let actual = string_field(doc.root(), "outcome") ?? "<missing>"
+    std.r#test.assert_msg(actual == outcome,
+        "Expected receipt outcome '${outcome}', got '${actual}': ${reply.text}")
+    move doc
+}
+
+fn assert_tool_error(reply: ToolReply, expected: str) needs { std.r#test.Asserts } {
+    std.r#test.assert_msg(reply.is_error, "Expected a tool error containing '${expected}', got: ${reply.text}")
+    std.r#test.assert_msg(reply.text.contains(expected),
+        "Expected error containing '${expected}', got: ${reply.text}")
+}
+
+fn receipt_uuid(doc: std.json.Doc, key: str, label: str) -> str needs { std.r#test.Asserts } {
+    let .Some(entity) = doc.root().get(key) else {
+        std.r#test.fail_msg("${label} receipt has no ${key}: ${std.json.encode(doc.root().to_value())}")
+        return ""
+    }
+    let .Some(uuid) = string_field(entity, "uuid") else {
+        std.r#test.fail_msg("${label} receipt's ${key} has no uuid: ${std.json.encode(doc.root().to_value())}")
+        return ""
+    }
+    uuid
+}
+
+fn observe(label: str, reply: ToolReply) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("LIVE ${label}: ${reply.text}")
+}
+
+fn live_guard(live: LiveConfig) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.r#test.Asserts }
+    fails { mcp.Error }
+{
+    let calls = Vec.new<McpProbe>()
+    calls.push(tool_call(1, "active_graph", "{}"))
+    let replies = run_live(live, calls)?
+    let reply = tool_reply(replies[0], 1)
+    if reply.is_error {
+        std.r#test.fail_msg("active_graph failed before any write: ${reply.text}")
+        return
+    }
+    let doc = tool_json(reply)
+    let url = string_field(doc.root(), "url") ?? ""
+    std.r#test.assert_msg(url == live.graph,
+        "Active graph URL '${url}' does not match LOGSEQ_LIVE_GRAPH '${live.graph}'. Open the intended throw-away graph before running live tests. No writes were sent.")
+}
+
+@tag("live")
+test "live read tools return data from the open graph" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let live = live_config()?
+        live_guard(live)?
+        let prefix = live_prefix("reads")?
+        let page_uuid = live_uuid()?
+        let title = "${prefix} Reads"
+        let create_args = std.json.encode(CreatePageArgs {
+            graph: live.graph.clone(), title: title.clone(), uuid: page_uuid.clone(), parent: ""
+        })
+        let created = run_live(live, [tool_call(1, "create_page", create_args)])?
+        let created_reply = tool_reply(created[0], 1)
+        let receipt = assert_receipt(created_reply, "verified")
+        assert receipt_uuid(receipt, "page", "create_page") == page_uuid
+        observe("create_page", created_reply)
+
+        let by_title = std.json.encode(PageArgs { graph: live.graph.clone(), page: title.clone() })
+        let by_uuid = std.json.encode(PageArgs { graph: live.graph.clone(), page: page_uuid.clone() })
+        let block_args = std.json.encode(BlockArgs { graph: live.graph.clone(), uuid: page_uuid.clone() })
+        let search_args = std.json.encode(SearchArgs { graph: live.graph.clone(), query: title.clone(), limit: 5 })
+        let replies = run_live(live, [
+            tool_call(2, "get_page", by_title),
+            tool_call(3, "get_page", by_uuid),
+            tool_call(4, "get_page_blocks", by_title),
+            tool_call(5, "search", search_args),
+            tool_call(6, "get_block", block_args),
+        ])?
+
+        let titled = tool_json(tool_reply(replies[0], 2))
+        assert string_field(titled.root(), "uuid") == .Some(page_uuid.clone())
+        let found = tool_json(tool_reply(replies[1], 3))
+        assert string_field(found.root(), "uuid") == .Some(page_uuid.clone())
+        let tree = tool_json(tool_reply(replies[2], 4))
+        assert tree.root().is_array()
+        let search_reply = tool_reply(replies[3], 5)
+        let search = tool_json(search_reply)
+        assert search.root().is_object() || search.root().is_array()
+        observe("search", search_reply)
+        let block = tool_json(tool_reply(replies[4], 6))
+        assert string_field(block.root(), "uuid") == .Some(page_uuid.clone())
+    }
+}
+
+
+fn json_value(text: str) -> std.json.Value needs { std.r#test.Asserts } {
+    let value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.r#test.fail_msg("Invalid test JSON value: ${text}")
+            return .Null
+        }
+    }
+    value
+}
+
+fn array_has_field(doc: std.json.Doc, key: str, field_name: str, value: str) -> bool {
+    let .Some(items) = doc.root().get(key) else { return false }
+    for index in 0..items.len() {
+        let .Some(item) = items.at(index) else { return false }
+        if string_field(item, field_name) == .Some(value.clone()) { return true }
+    }
+    false
+}
+
+
+@tag("live")
+test "live page writes verify receipts, retries and pagination" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let live = live_config()?
+        live_guard(live)?
+        let prefix = live_prefix("pages")?
+        let parent_uuid = live_uuid()?
+        let child_uuid = live_uuid()?
+        let target_uuid = live_uuid()?
+        let parent_title = "${prefix} Parent"
+        let child_title = "${prefix} Child"
+        let target_title = "${prefix} Target"
+        let parent_args = std.json.encode(CreatePageArgs {
+            graph: live.graph.clone(), title: parent_title.clone(), uuid: parent_uuid.clone(), parent: ""
+        })
+        let child_args = std.json.encode(CreatePageArgs {
+            graph: live.graph.clone(), title: child_title.clone(), uuid: child_uuid.clone(), parent: parent_uuid.clone()
+        })
+        let target_args = std.json.encode(CreatePageArgs {
+            graph: live.graph.clone(), title: target_title.clone(), uuid: target_uuid.clone(), parent: ""
+        })
+        let created = run_live(live, [
+            tool_call(1, "create_page", parent_args),
+            tool_call(2, "create_page", child_args),
+            tool_call(3, "create_page", target_args),
+        ])?
+        let parent_reply = tool_reply(created[0], 1)
+        let child_reply = tool_reply(created[1], 2)
+        let target_reply = tool_reply(created[2], 3)
+        assert_receipt(parent_reply, "verified")
+        assert_receipt(child_reply, "verified")
+        assert_receipt(target_reply, "verified")
+        let child_receipt = tool_json(child_reply)
+        assert receipt_uuid(child_receipt, "page", "create_page") == child_uuid
+        observe("create_page parent", parent_reply)
+        observe("create_page child", child_reply)
+
+        let retried = run_live(live, [tool_call(4, "create_page", child_args)])?
+        assert_receipt(tool_reply(retried[0], 4), "already_satisfied")
+
+        let renamed_title = "${prefix} Renamed"
+        let rename_args = std.json.encode(RenameArgs {
+            graph: live.graph.clone(), identity: child_uuid.clone(), title: renamed_title.clone()
+        })
+        let move_args = std.json.encode(MoveArgs {
+            graph: live.graph.clone(), source_uuid: child_uuid.clone(), target_uuid: target_uuid.clone()
+        })
+        let list_args = std.json.encode(ListPagesArgs {
+            graph: live.graph.clone(), filter: prefix.clone(), limit: 1, cursor: ""
+        })
+        let changed = run_live(live, [
+            tool_call(5, "rename_page", rename_args),
+            tool_call(6, "move_page", move_args),
+            tool_call(7, "list_pages", list_args),
+        ])?
+        let rename_reply = tool_reply(changed[0], 5)
+        let move_reply = tool_reply(changed[1], 6)
+        assert_receipt(rename_reply, "verified")
+        assert_receipt(move_reply, "verified")
+        observe("rename_page", rename_reply)
+        observe("move_page", move_reply)
+
+        let first = tool_json(tool_reply(changed[2], 7))
+        assert number_field(first.root(), "total") == .Some(3)
+        let .Some(first_pages) = first.root().get("pages") else { std.r#test.fail_msg("first page has no pages array"); return }
+        assert first_pages.len() == 1
+        let first_cursor = string_field(first.root(), "next_cursor") ?? ""
+        assert first_cursor != ""
+        let .Some(first_entry) = first_pages.at(0) else { std.r#test.fail_msg("first page is empty"); return }
+        let first_uuid = string_field(first_entry, "uuid") ?? ""
+
+        let second_args = std.json.encode(ListPagesArgs {
+            graph: live.graph.clone(), filter: prefix.clone(), limit: 1, cursor: first_cursor
+        })
+        let second_call = run_live(live, [tool_call(8, "list_pages", second_args)])?
+        let second_reply = tool_reply(second_call[0], 8)
+        let second = tool_json(second_reply)
+        assert number_field(second.root(), "total") == .Some(3)
+        let .Some(second_pages) = second.root().get("pages") else { std.r#test.fail_msg("second page has no pages array"); return }
+        assert second_pages.len() == 1
+        let second_cursor = string_field(second.root(), "next_cursor") ?? ""
+        assert second_cursor != ""
+        let .Some(second_entry) = second_pages.at(0) else { std.r#test.fail_msg("second page is empty"); return }
+        let second_uuid = string_field(second_entry, "uuid") ?? ""
+        assert second_uuid != first_uuid
+
+        let third_args = std.json.encode(ListPagesArgs {
+            graph: live.graph.clone(), filter: prefix.clone(), limit: 1, cursor: second_cursor
+        })
+        let third_call = run_live(live, [tool_call(9, "list_pages", third_args)])?
+        let third_reply = tool_reply(third_call[0], 9)
+        let third = tool_json(third_reply)
+        assert number_field(third.root(), "total") == .Some(3)
+        let .Some(third_pages) = third.root().get("pages") else { std.r#test.fail_msg("third page has no pages array"); return }
+        assert third_pages.len() == 1
+        assert string_field(third.root(), "next_cursor") is .None
+        let .Some(third_entry) = third_pages.at(0) else { std.r#test.fail_msg("third page is empty"); return }
+        let third_uuid = string_field(third_entry, "uuid") ?? ""
+        assert third_uuid != first_uuid && third_uuid != second_uuid
+        observe("list_pages", third_reply)
+    }
+}
+
+
+@tag("live")
+test "live block writes and note retries verify their receipts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let live = live_config()?
+        live_guard(live)?
+        let prefix = live_prefix("blocks")?
+        let page_uuid = live_uuid()?
+        let page_title = "${prefix} Blocks"
+        let create_args = std.json.encode(CreatePageArgs {
+            graph: live.graph.clone(), title: page_title.clone(), uuid: page_uuid.clone(), parent: ""
+        })
+        let created = run_live(live, [tool_call(1, "create_page", create_args)])?
+        assert_receipt(tool_reply(created[0], 1), "verified")
+
+        let block1 = live_uuid()?
+        let block2 = live_uuid()?
+        let block3 = live_uuid()?
+        let note_uuid = live_uuid()?
+        let note_text = "Live note for ${prefix}"
+        let append_args = std.json.encode(PageBlockArgs {
+            graph: live.graph.clone(), page: page_uuid.clone(), uuid: block1.clone(), content: "Alpha"
+        })
+        let prepend_args = std.json.encode(PageBlockArgs {
+            graph: live.graph.clone(), page: page_uuid.clone(), uuid: block2.clone(), content: "Beta"
+        })
+        let note_args = std.json.encode(AppendArgs {
+            graph: live.graph.clone(), page_uuid: page_uuid.clone(), note_uuid: note_uuid.clone(), text: note_text.clone()
+        })
+        let written = run_live(live, [
+            tool_call(2, "append_block", append_args),
+            tool_call(3, "prepend_block", prepend_args),
+            tool_call(4, "append_note", note_args),
+        ])?
+        assert_receipt(tool_reply(written[0], 2), "verified")
+        assert_receipt(tool_reply(written[1], 3), "verified")
+        let note_receipt = assert_receipt(tool_reply(written[2], 4), "verified")
+        assert receipt_uuid(note_receipt, "block", "append_note") == note_uuid
+
+        let insert_args = std.json.encode(InsertBlockArgs {
+            graph: live.graph.clone(), target_uuid: block1.clone(), uuid: block3.clone(),
+            content: "Child", sibling: false, before: false
+        })
+        let update_args = std.json.encode(BlockContentArgs {
+            graph: live.graph.clone(), uuid: block3.clone(), content: "Changed"
+        })
+        let move_args = std.json.encode(MoveArgs {
+            graph: live.graph.clone(), source_uuid: block3.clone(), target_uuid: block2.clone()
+        })
+        let get_args = std.json.encode(BlockArgs { graph: live.graph.clone(), uuid: block3.clone() })
+        let changed = run_live(live, [
+            tool_call(5, "insert_block", insert_args),
+            tool_call(6, "update_block", update_args),
+            tool_call(7, "move_block", move_args),
+            tool_call(8, "get_block", get_args),
+        ])?
+        assert_receipt(tool_reply(changed[0], 5), "verified")
+        assert_receipt(tool_reply(changed[1], 6), "verified")
+        let moved_reply = tool_reply(changed[2], 7)
+        assert_receipt(moved_reply, "verified")
+        let moved = tool_json(tool_reply(changed[3], 8))
+        assert string_field(moved.root(), "uuid") == .Some(block3.clone())
+        assert string_field(moved.root(), "content") == .Some("Changed")
+        observe("move_block", moved_reply)
+
+        let conflict_args = std.json.encode(AppendArgs {
+            graph: live.graph.clone(), page_uuid: page_uuid.clone(), note_uuid: note_uuid.clone(),
+            text: "Different note text"
+        })
+        let retried = run_live(live, [
+            tool_call(9, "append_block", append_args),
+            tool_call(10, "append_note", note_args),
+            tool_call(11, "append_note", conflict_args),
+            tool_call(12, "update_block", update_args),
+            tool_call(13, "move_block", move_args),
+        ])?
+        assert_receipt(tool_reply(retried[0], 9), "already_satisfied")
+        assert_receipt(tool_reply(retried[1], 10), "already_satisfied")
+        let conflict_reply = tool_reply(retried[2], 11)
+        assert_tool_error(conflict_reply, "existing note UUID conflicts")
+        assert_receipt(tool_reply(retried[3], 12), "already_satisfied")
+        assert_receipt(tool_reply(retried[4], 13), "already_satisfied")
+        observe("conflicting note retry", conflict_reply)
+
+        let delete_args = std.json.encode(BlockArgs { graph: live.graph.clone(), uuid: block3.clone() })
+        let deleted = run_live(live, [tool_call(14, "delete_block", delete_args)])?
+        let delete_reply = tool_reply(deleted[0], 14)
+        let delete_receipt = assert_receipt(delete_reply, "verified")
+        let note = string_field(delete_receipt.root(), "note") ?? ""
+        observe("delete_block", delete_reply)
+        let retried_delete = run_live(live, [tool_call(15, "delete_block", delete_args)])?
+        let retried_reply = tool_reply(retried_delete[0], 15)
+        if note.contains("Recycle") {
+            assert_tool_error(retried_reply, "Recycle")
+        } else {
+            let _ = assert_receipt(retried_reply, "already_satisfied")
+        }
+    }
+}
+
+
+@tag("live")
+test "live native tag writes and discovery use Logseq tag APIs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let live = live_config()?
+        live_guard(live)?
+        let prefix = live_prefix("tags")?
+        let page_uuid = live_uuid()?
+        let page_title = "${prefix} TagTarget"
+        let tag_title = "${prefix}Person"
+        let create_page_args = std.json.encode(CreatePageArgs {
+            graph: live.graph.clone(), title: page_title.clone(), uuid: page_uuid.clone(), parent: ""
+        })
+        let missing_args = std.json.encode(TagTitleArgs { graph: live.graph.clone(), title: tag_title.clone() })
+        let setup = run_live(live, [
+            tool_call(1, "create_page", create_page_args),
+            tool_call(2, "get_tag", missing_args),
+        ])?
+        assert_receipt(tool_reply(setup[0], 1), "verified")
+        let missing_reply = tool_reply(setup[1], 2)
+        let missing = tool_json(missing_reply)
+        assert string_field(missing.root(), "status") == .Some("missing")
+        observe("get_tag missing", missing_reply)
+
+        let create_args = std.json.encode(TagTitleArgs { graph: live.graph.clone(), title: tag_title.clone() })
+        let list_args = std.json.encode(ListTagsArgs { graph: live.graph.clone(), limit: 500 })
+        let created = run_live(live, [
+            tool_call(3, "create_tag", create_args),
+            tool_call(4, "create_tag", create_args),
+            tool_call(5, "get_tag", missing_args),
+            tool_call(6, "list_tags", list_args),
+        ])?
+        let create_reply = tool_reply(created[0], 3)
+        let tag_receipt = assert_receipt(create_reply, "verified")
+        let tag_uuid = receipt_uuid(tag_receipt, "tag", "create_tag")
+        assert_receipt(tool_reply(created[1], 4), "already_satisfied")
+        let found_reply = tool_reply(created[2], 5)
+        let found = tool_json(found_reply)
+        assert string_field(found.root(), "status") == .Some("tag")
+        assert number_field(found.root(), "matches") == .Some(1)
+        let .Some(found_tag) = found.root().get("tag") else { std.r#test.fail_msg("get_tag found no tag"); return }
+        assert string_field(found_tag, "uuid") == .Some(tag_uuid.clone())
+        let listed_reply = tool_reply(created[3], 6)
+        let listed = tool_json(listed_reply)
+        assert array_has_field(listed, "tags", "title", tag_title)
+        observe("create_tag", create_reply)
+        observe("list_tags", listed_reply)
+
+        let tag_args = std.json.encode(TagArgs {
+            graph: live.graph.clone(), identity: page_uuid.clone(), tag: tag_title.clone()
+        })
+        let membership = run_live(live, [
+            tool_call(7, "add_tag", tag_args),
+            tool_call(8, "add_tag", tag_args),
+            tool_call(9, "remove_tag", tag_args),
+            tool_call(10, "remove_tag", tag_args),
+        ])?
+        assert_receipt(tool_reply(membership[0], 7), "verified")
+        assert_receipt(tool_reply(membership[1], 8), "already_satisfied")
+        assert_receipt(tool_reply(membership[2], 9), "verified")
+        assert_receipt(tool_reply(membership[3], 10), "already_satisfied")
+
+        let direct_title = "${prefix} Direct"
+        let direct_uuid = live_uuid()?
+        let direct_args = std.json.encode(CreatePageArgs {
+            graph: live.graph.clone(), title: direct_title.clone(), uuid: direct_uuid.clone(), parent: ""
+        })
+        let direct = run_live(live, [tool_call(11, "create_page", direct_args)])?
+        assert_receipt(tool_reply(direct[0], 11), "verified")
+        let conflict_args = std.json.encode(TagTitleArgs { graph: live.graph.clone(), title: direct_title.clone() })
+        let tag_pages_args = std.json.encode(ListPagesArgs {
+            graph: live.graph.clone(), filter: tag_title.clone(), limit: 10, cursor: ""
+        })
+        let conflicts = run_live(live, [
+            tool_call(12, "create_tag", conflict_args),
+            tool_call(13, "list_pages", tag_pages_args),
+        ])?
+        let conflict_reply = tool_reply(conflicts[0], 12)
+        assert_tool_error(conflict_reply, "ordinary page")
+        observe("create_tag ordinary page conflict", conflict_reply)
+
+        let tag_pages_reply = tool_reply(conflicts[1], 13)
+        let tag_pages = tool_json(tag_pages_reply)
+        let tag_total = number_field(tag_pages.root(), "total") ?? 0
+        assert tag_total > 0
+        let .Some(tag_entries) = tag_pages.root().get("pages") else { std.r#test.fail_msg("list_pages returned no pages array"); return }
+        let .Some(tag_entry) = tag_entries.at(0) else { std.r#test.fail_msg("tag page list is empty"); return }
+        let .Some(tag_flag) = tag_entry.get("is_tag") else { std.r#test.fail_msg("tag page has no is_tag"); return }
+        assert tag_flag.as_bool() == .Some(true)
+        observe("list_pages tag", tag_pages_reply)
+    }
+}
+
+@tag("live")
+test "live property writes preserve value types and receipts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let live = live_config()?
+        live_guard(live)?
+        let prefix = live_prefix("properties")?
+        let page_uuid = live_uuid()?
+        let page_title = "${prefix} PropertyTarget"
+        let create_args = std.json.encode(CreatePageArgs {
+            graph: live.graph.clone(), title: page_title.clone(), uuid: page_uuid.clone(), parent: ""
+        })
+        let created = run_live(live, [tool_call(1, "create_page", create_args)])?
+        assert_receipt(tool_reply(created[0], 1), "verified")
+
+        // Logseq custom properties use a plain name; a qualified user.property/... ident
+        // can only be set when that property already exists.
+        let key = "liveproperty${prefix}"
+        let text_key = "liveproperty${prefix}text"
+        let number_args = std.json.encode(PropertyArgs {
+            graph: live.graph.clone(), identity: page_uuid.clone(), key: key.clone(), value: json_value("7")
+        })
+        let text_args = std.json.encode(PropertyArgs {
+            graph: live.graph.clone(), identity: page_uuid.clone(), key: text_key.clone(), value: json_value(std.json.encode("text"))
+        })
+        let remove_args = std.json.encode(RemovePropertyArgs {
+            graph: live.graph.clone(), identity: page_uuid.clone(), key: key.clone()
+        })
+        let text_remove_args = std.json.encode(RemovePropertyArgs {
+            graph: live.graph.clone(), identity: page_uuid.clone(), key: text_key.clone()
+        })
+        let numbers = run_live(live, [
+            tool_call(2, "set_property", number_args),
+            tool_call(3, "set_property", number_args),
+        ])?
+        let number_reply = tool_reply(numbers[0], 2)
+        observe("set_property number", number_reply)
+        assert_receipt(number_reply, "verified")
+        assert_receipt(tool_reply(numbers[1], 3), "already_satisfied")
+        observe("set_property number", number_reply)
+
+        let strings = run_live(live, [tool_call(4, "set_property", text_args)])?
+        let text_reply = tool_reply(strings[0], 4)
+        assert_receipt(text_reply, "verified")
+        observe("set_property text", text_reply)
+
+        let removed = run_live(live, [
+            tool_call(5, "remove_property", remove_args),
+            tool_call(6, "remove_property", remove_args),
+            tool_call(7, "remove_property", text_remove_args),
+            tool_call(8, "remove_property", text_remove_args),
+        ])?
+        assert_receipt(tool_reply(removed[0], 5), "verified")
+        assert_receipt(tool_reply(removed[1], 6), "already_satisfied")
+        assert_receipt(tool_reply(removed[2], 7), "verified")
+        assert_receipt(tool_reply(removed[3], 8), "already_satisfied")
+
+        let bool_key = "liveproperty${prefix}bool"
+        let bool_args = std.json.encode(PropertyArgs {
+            graph: live.graph.clone(), identity: page_uuid.clone(), key: bool_key.clone(), value: json_value("true")
+        })
+        let bool_remove_args = std.json.encode(RemovePropertyArgs {
+            graph: live.graph.clone(), identity: page_uuid.clone(), key: bool_key.clone()
+        })
+        let json_key = "liveproperty${prefix}json"
+        let json_args = std.json.encode(PropertyArgs {
+            graph: live.graph.clone(), identity: page_uuid.clone(), key: json_key.clone(),
+            value: json_value("{\"a\":1}")
+        })
+        let json_remove_args = std.json.encode(RemovePropertyArgs {
+            graph: live.graph.clone(), identity: page_uuid.clone(), key: json_key.clone()
+        })
+        let other_values = run_live(live, [
+            tool_call(10, "set_property", bool_args),
+            tool_call(11, "set_property", bool_args),
+            tool_call(12, "set_property", json_args),
+            tool_call(13, "set_property", json_args),
+            tool_call(14, "remove_property", bool_remove_args),
+            tool_call(15, "remove_property", json_remove_args),
+        ])?
+        assert_receipt(tool_reply(other_values[0], 10), "verified")
+        assert_receipt(tool_reply(other_values[1], 11), "already_satisfied")
+        assert_receipt(tool_reply(other_values[2], 12), "verified")
+        assert_receipt(tool_reply(other_values[3], 13), "already_satisfied")
+        assert_receipt(tool_reply(other_values[4], 14), "verified")
+        assert_receipt(tool_reply(other_values[5], 15), "verified")
+
+        let pages_args = std.json.encode(ListPagesArgs {
+            graph: live.graph.clone(), filter: prefix.clone(), limit: 10, cursor: ""
+        })
+        let pages_call = run_live(live, [tool_call(16, "list_pages", pages_args)])?
+        let pages_reply = tool_reply(pages_call[0], 16)
+        let pages = tool_json(pages_reply)
+        let .Some(entries) = pages.root().get("pages") else { std.r#test.fail_msg("list_pages returned no pages array"); return }
+        let target_seen = false
+        let property_seen = false
+        for index in 0..entries.len() {
+            let .Some(entry) = entries.at(index) else { std.r#test.fail_msg("unreadable page entry"); return }
+            let .Some(property_flag) = entry.get("is_property") else { std.r#test.fail_msg("page has no is_property"); return }
+            if string_field(entry, "title") == .Some(page_title.clone()) {
+                target_seen = true
+                assert property_flag.as_bool() == .Some(false)
+            }
+            if property_flag.as_bool() == .Some(true) { property_seen = true }
+        }
+        assert target_seen && property_seen
+        observe("list_pages property target", pages_reply)
+    }
+}
+
+
+@tag("live")
+test "live Recycle refusals and rename onto an existing title" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let live = live_config()?
+        live_guard(live)?
+        let prefix = live_prefix("recycle")?
+        let recycled_uuid = live_uuid()?
+        let recycled_title = "${prefix} Recycled"
+        let create_args = std.json.encode(CreatePageArgs {
+            graph: live.graph.clone(), title: recycled_title.clone(), uuid: recycled_uuid.clone(), parent: ""
+        })
+        let delete_args = std.json.encode(IdentityArgs {
+            graph: live.graph.clone(), identity: recycled_uuid.clone()
+        })
+        let first = run_live(live, [
+            tool_call(1, "create_page", create_args),
+            tool_call(2, "delete_page", delete_args),
+        ])?
+        assert_receipt(tool_reply(first[0], 1), "verified")
+        let delete_reply = tool_reply(first[1], 2)
+        let delete_receipt = assert_receipt(delete_reply, "verified")
+        let note = string_field(delete_receipt.root(), "note") ?? ""
+        assert note.contains("Recycle")
+        observe("delete_page to Recycle", delete_reply)
+
+        let get_args = std.json.encode(PageArgs { graph: live.graph.clone(), page: recycled_uuid.clone() })
+        let block_uuid = live_uuid()?
+        let block_args = std.json.encode(PageBlockArgs {
+            graph: live.graph.clone(), page: recycled_uuid.clone(), uuid: block_uuid, content: "must not be written"
+        })
+        let other_uuid = live_uuid()?
+        let recreate_args = std.json.encode(CreatePageArgs {
+            graph: live.graph.clone(), title: recycled_title.clone(), uuid: other_uuid, parent: ""
+        })
+        let refused = run_live(live, [
+            tool_call(3, "get_page", get_args),
+            tool_call(4, "delete_page", delete_args),
+            tool_call(5, "append_block", block_args),
+            tool_call(6, "create_page", recreate_args),
+        ])?
+        let recycled_page = tool_json(tool_reply(refused[0], 3))
+        let recycled_value = recycled_page.root().to_value()
+        assert number(recycled_value, ":logseq.property/deleted-at") is .Some(_)
+        assert_tool_error(tool_reply(refused[1], 4), "Recycle")
+        assert_tool_error(tool_reply(refused[2], 5), "Recycle")
+        assert_tool_error(tool_reply(refused[3], 6), "Recycle")
+
+        let first_uuid = live_uuid()?
+        let second_uuid = live_uuid()?
+        let first_title = "${prefix} Collision A"
+        let second_title = "${prefix} Collision B"
+        let first_args = std.json.encode(CreatePageArgs {
+            graph: live.graph.clone(), title: first_title.clone(), uuid: first_uuid.clone(), parent: ""
+        })
+        let second_args = std.json.encode(CreatePageArgs {
+            graph: live.graph.clone(), title: second_title.clone(), uuid: second_uuid.clone(), parent: ""
+        })
+        let collision_setup = run_live(live, [
+            tool_call(7, "create_page", first_args),
+            tool_call(8, "create_page", second_args),
+        ])?
+        assert_receipt(tool_reply(collision_setup[0], 7), "verified")
+        assert_receipt(tool_reply(collision_setup[1], 8), "verified")
+
+        let collision_args = std.json.encode(RenameArgs {
+            graph: live.graph.clone(), identity: second_uuid.clone(), title: first_title.clone()
+        })
+        let collision_call = run_live(live, [tool_call(9, "rename_page", collision_args)])?
+        let collision = tool_reply(collision_call[0], 9)
+        if collision.is_error {
+            assert collision.text.contains("outcome_unknown") || collision.text.contains("rejected_before_write")
+        } else {
+            let collision_doc = tool_json(collision)
+            let outcome = string_field(collision_doc.root(), "outcome") ?? ""
+            assert outcome == "not_applied" || outcome == "verified" || outcome == "already_satisfied"
+        }
+        observe("rename_page onto an existing title", collision)
+    }
+}
+
+fn live_list_pages(live: LiveConfig, run: str) -> (Vec<LivePage>, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.r#test.Asserts }
+    fails { mcp.Error }
+{
+    let args = std.json.encode(ListPagesArgs {
+        graph: live.graph.clone(), filter: run.clone(), limit: 500, cursor: ""
+    })
+    let replies = run_live(live, [tool_call(1, "list_pages", args)])?
+    let reply = tool_reply(replies[0], 1)
+    let doc = tool_json(reply)
+    let total = number_field(doc.root(), "total") ?? 0
+    let pages = Vec.new<LivePage>()
+    let .Some(entries) = doc.root().get("pages") else {
+        std.r#test.fail_msg("cleanup list_pages returned no pages array: ${reply.text}")
+        return (move pages, total)
+    }
+    for index in 0..entries.len() {
+        let .Some(entry) = entries.at(index) else {
+            std.r#test.fail_msg("cleanup list_pages returned an unreadable entry")
+            return (move pages, total)
+        }
+        let .Some(uuid) = string_field(entry, "uuid") else {
+            std.r#test.fail_msg("cleanup list_pages returned an entry without a UUID")
+            return (move pages, total)
+        }
+        let .Some(title) = string_field(entry, "title") else {
+            std.r#test.fail_msg("cleanup list_pages returned an entry without a title")
+            return (move pages, total)
+        }
+        pages.push(LivePage { uuid: move uuid, title: move title })
+    }
+    (move pages, total)
+}
+
+fn live_delete_page(live: LiveConfig, uuid: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.r#test.Asserts }
+    fails { mcp.Error }
+{
+    let args = std.json.encode(IdentityArgs { graph: live.graph.clone(), identity: uuid.clone() })
+    let replies = run_live(live, [tool_call(2, "delete_page", args)])?
+    let reply = tool_reply(replies[0], 2)
+    if reply.is_error {
+        // The Recycle test leaves a page there deliberately, and cleanup does not
+        // purge it: the server has no purge tool, and the caller empties Recycle.
+        if reply.text.contains("Recycle") { return "recycled" }
+        std.r#test.fail_msg("cleanup delete_page failed for ${uuid}: ${reply.text}")
+        return "failed"
+    }
+    let doc = tool_json(reply)
+    let outcome = string_field(doc.root(), "outcome") ?? ""
+    if outcome == "already_satisfied" { return "gone" }
+    if outcome == "verified" {
+        let note = string_field(doc.root(), "note") ?? ""
+        if note.contains("Recycle") { return "recycled" }
+        // Logseq hard-retracts tag and property pages instead of recycling them.
+        return "gone"
+    }
+    std.r#test.fail_msg("cleanup delete_page did not apply for ${uuid}: ${reply.text}")
+    "failed"
+}
+
+fn live_cleanup_verify(live: LiveConfig, page: LivePage) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.r#test.Asserts }
+    fails { mcp.Error }
+{
+    let args = std.json.encode(PageArgs { graph: live.graph.clone(), page: page.uuid.clone() })
+    let replies = run_live(live, [tool_call(3, "get_page", args)])?
+    let reply = tool_reply(replies[0], 3)
+    if reply.is_error {
+        return reply.text.contains("Logseq page not found")
+    }
+    let doc = tool_json(reply)
+    let value = doc.root().to_value()
+    if number(value, ":logseq.property/deleted-at") is .Some(_) { return true }
+    if string_field(doc.root(), "deletedAt") is .Some(_) { return true }
+    if doc.root().get("recycled") is .Some(flag) { return flag.as_bool() == .Some(true) }
+    false
+}
+
+fn live_tags_with(live: LiveConfig, run: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.r#test.Asserts }
+    fails { mcp.Error }
+{
+    let args = std.json.encode(ListTagsArgs { graph: live.graph.clone(), limit: 500 })
+    let replies = run_live(live, [tool_call(4, "list_tags", args)])?
+    let reply = tool_reply(replies[0], 4)
+    let doc = tool_json(reply)
+    let .Some(tags) = doc.root().get("tags") else {
+        std.r#test.fail_msg("cleanup list_tags returned no tags array: ${reply.text}")
+        return 0
+    }
+    let count = 0
+    for index in 0..tags.len() {
+        let .Some(tag) = tags.at(index) else { continue }
+        let title = string_field(tag, "title") ?? ""
+        if title.contains(run) { count += 1 }
+    }
+    count
+}
+
+@tag("live-cleanup")
+test "live cleanup deletes test artifacts or leaves them in Recycle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let run = live_run_id()
+        let live = live_config()?
+        live_guard(live)?
+        let (pages, total) = live_list_pages(live, run)?
+        if total > 500 {
+            std.r#test.fail_msg("Refusing cleanup: more than 500 pages contain ${run}")
+            return
+        }
+        let recycled: u64 = 0
+        for index in 0..pages.len() {
+            let outcome = live_delete_page(live, pages[index].uuid)?
+            if outcome == "recycled" { recycled += 1 }
+        }
+        let active: u64 = 0
+        for index in 0..pages.len() {
+            if !live_cleanup_verify(live, pages[index])? { active += 1 }
+        }
+        let tags = live_tags_with(live, run)?
+        std.sys.Stdio.eprintln("LIVE cleanup: ${pages.len()} page(s) matched, ${recycled} left in Recycle, ${active} still active")
+        assert active == 0
+        assert tags == 0
+    }
+}

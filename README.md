@@ -13,7 +13,7 @@ blood pkg fetch
 bash scripts/build.sh
 blood --frozen check
 blood --frozen lint
-blood --frozen test --engine native --timeout 20
+blood --frozen test --skip-tag live --skip-tag live-cleanup --engine native --timeout 20
 ```
 
 The build script embeds the `package.blood` version in the executable through
@@ -21,8 +21,48 @@ a generated Blood source file. Re-run it after changing the manifest version.
 
 The native Blood tests exercise the HTTP handler and use a loopback fixture for
 the desktop API. One test launches `build/logseq-mcp` and checks discovery over
-a loopback socket. The tests use dummy credentials and leave the desktop graph
-alone.
+a loopback socket. These tests use dummy credentials and leave the desktop
+graph alone.
+
+### Live tests
+
+Tests tagged `live` run the same MCP handler against the Logseq graph that is
+open on the desktop. Use a disposable DB graph, not a graph with content you
+need.
+
+Set `LOGSEQ_LIVE_GRAPH` to the exact `url` returned by `active_graph` and
+`LOGSEQ_TOKEN` to the **desktop API token** (not the MCP client's
+`LOGSEQ_MCP_TOKEN`). `LOGSEQ_LIVE_PORT` is optional and defaults to `12315`.
+Then run:
+
+```sh
+bash scripts/live-tests.sh
+```
+
+The wrapper generates a `LOGSEQ_LIVE_RUN` identifier, runs the live tests, and
+then runs the `live-cleanup` test even if the live suite fails. Cleanup uses
+MCP tools to delete the pages, tags and property definitions created by that
+run. Ordinary pages go to Recycle, where Logseq keeps them; tag and property
+pages are hard-retracted. Pages already in Recycle are left there. Empty
+Recycle manually when convenient. A separate purge tool is future work.
+
+The graph is checked before each test's first write; a URL mismatch stops the
+test. Cleanup only touches names containing the generated run identifier. If
+the wrapper is interrupted, or cleanup fails, test artifacts can remain.
+To clean a run manually, set the same `LOGSEQ_LIVE_RUN` and run
+`blood --frozen test --tag live-cleanup --engine native --timeout 120`.
+
+Extra arguments are passed to the live test command, for example:
+
+```sh
+bash scripts/live-tests.sh --show-output
+bash scripts/live-tests.sh -k 'property writes' --show-output
+```
+
+The live tests fail if only one of `LOGSEQ_LIVE_GRAPH` and `LOGSEQ_LIVE_TOKEN`
+is set, and skip when both are absent. The wrapper sets `LOGSEQ_LIVE_TOKEN`
+from `LOGSEQ_TOKEN` and sets `BLOOD_NO_VERDICT_CACHE=1` so a previous verdict
+cannot replace a live run.
 
 For version tags, CI packaging, and publishing, see [RELEASING.md](RELEASING.md).
 To move to a newer Blood release, see [BLOOD_UPGRADE.md](BLOOD_UPGRADE.md).
@@ -204,16 +244,32 @@ says so. `list_pages` does not report whether a page is in Recycle.
 - The synthetic meeting pilot confirmed two notes landed on the same page in
   append order. A live meeting workflow and later rediscovery are still
   untested.
-- Tag and typed-property mutations have native fixture coverage only.
+- Tagged live tests against the installed Logseq desktop build on 2026-12-30
+  covered read tools, page and block writes, safe retries, `list_pages`
+  pagination and tag/property classification, native tags, typed properties,
+  Recycle refusals, and renaming onto an existing title. They ran on the local
+  DB graph `logseq_db_Demo`.
+- The live wrapper's cleanup was exercised on a passing run and on a
+  deliberately failing run. In both cases it left no active test pages;
+  ordinary pages remained in Recycle for manual purging.
 - Native tag creation and lookup (`create_tag`, `get_tag`, `list_tags`) have
-  native fixture coverage only. Their desktop calls (`logseq.DB.createTag`,
-  `logseq.DB.getTagsByName` and `logseq.DB.getAllTags`) were confirmed in the
-  Logseq 2.0.4 source, not on an installed build. An unsupported build is
+  fixture and live coverage, including `logseq.DB.createTag`,
+  `logseq.DB.getTagsByName` and `logseq.DB.getAllTags`. An unsupported build is
   reported as `unsupported_api` rather than by a fallback.
-- The write receipts, the Recycle check in `create_page` and `list_pages`
-  have native fixture coverage only. `list_pages` reads the pages with
-  `logseq.Editor.getAllPages` and classifies them with `logseq.DB.getAllTags`
-  and `logseq.DB.getAllProperties`; these were confirmed in the Logseq 2.0.4
-  source, not on an installed build. The live checks above were made before
-  write receipts existed, when write tools returned plain entities or
-  sentences.
+- `set_property` and `remove_property` have fixture and live coverage for
+  number, string, boolean and JSON values. On a DB graph,
+  `logseq.Editor.getBlockProperty` returns a property entity whose `value`
+  holds the value, so the server
+  unwraps it before comparing. New custom properties use plain names; the
+  installed build rejected a new qualified `user.property/...` key. Node or
+  reference values are not covered: Logseq returned the referenced page title
+  for a value set by entity ID, so such a value may not round-trip.
+- The write receipts, the Recycle checks and `list_pages` have fixture and
+  live coverage. Recycled pages are confirmed to report
+  `:logseq.property/deleted-at`, which the refusals rely on.
+- Renaming a page onto a title another page holds is now exercised live. The
+  installed build rejects the write with HTTP 500, and the server reports
+  `outcome_unknown` because the write was sent and could not be confirmed.
+- The live checks above were made after write receipts were introduced. The
+  earlier OpenCode checks used the previous plain-entity and sentence
+  responses.

@@ -127,7 +127,7 @@ jobs:
           bash scripts/build.sh
           blood --frozen check
           blood --frozen lint
-          blood --frozen test --engine native --timeout 20
+          blood --frozen test --skip-tag live --skip-tag live-cleanup --engine native --timeout 20
 
       - name: Verify systemd unit against the build
         if: runner.os == 'Linux'
