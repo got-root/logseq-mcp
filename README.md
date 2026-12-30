@@ -55,11 +55,11 @@ For background operation, see the [systemd user-service runbook](deploy/README.m
 
 | MCP tool | Purpose |
 | --- | --- |
-| `active_graph`, `get_page`, `get_page_blocks`, `get_block`, `search` | Graph identity, lookup, block trees and search. |
+| `active_graph`, `get_page`, `get_page_blocks`, `get_block`, `search`, `get_tag`, `list_tags` | Graph identity, lookup, block trees, search and native tag discovery. |
 | `append_note`, `append_block`, `prepend_block`, `insert_block`, `update_block`, `move_block`, `delete_block` | Block mutations with read-back. `append_note` returns a note UUID and an `already_present` flag. |
 | `create_page`, `rename_page`, `delete_page` | Page lifecycle. Supply `parent` to create a sub-page using Logseq's `Title #Page` insertion path. |
 | `move_page` | Reparent an existing page using the desktop move operation. |
-| `add_tag`, `remove_tag`, `set_property`, `remove_property` | Tag membership and property value mutations with read-back. |
+| `create_tag`, `add_tag`, `remove_tag`, `set_property`, `remove_property` | Native tag creation, tag membership and property value mutations with read-back. `add_tag` and `remove_tag` only apply a tag that already exists. |
 
 Use the graph URL for the intended graph; don't substitute the currently open
 graph if it differs. `append_note` checks the active graph immediately before
@@ -73,7 +73,47 @@ resolve by UUID; this tool does not permanently purge it.
 Keep tool grants and write approvals in the MCP client. The supplied token
 authenticates the connection to this server; it does not grant different
 permissions per tool. The desktop app determines which graph is open and
-which operations it supports.
+which operations it supports. `create_tag` is a write tool and needs its own
+grant and approval in the client; `get_tag` and `list_tags` are read-only.
+
+### Native tags
+
+A native tag is a Logseq class. It is not the same as an ordinary page with the
+same title, and it is not the `Page Tags` property, which stores
+`:logseq.property/page-tags` without adding a native tag. To create and apply
+one:
+
+1. Run `create_tag` with a title. It calls Logseq's native tag-creation API
+   (`logseq.DB.createTag`), then reads the tag back by name before reporting
+   success. The receipt is `{"outcome":"verified","tag":{...}}` with the tag's
+   `id`, `uuid`, `title` and `ident`.
+2. Apply it to a page or block with `add_tag`, using the tag title from the
+   receipt. `add_tag` verifies the tag is in the target's native `tags` field.
+3. Use `get_tag` when you need to know what a name refers to. It returns a
+   `status` of `tag`, `ambiguous`, `ordinary_page` or `missing`. `list_tags`
+   lists native tags up to a `limit` of 500; its order is Logseq's and is not
+   stable across calls.
+
+`create_tag` is safe to retry with the same title. A retry finds an existing
+native tag by name and returns `{"outcome":"already_satisfied",...}` without
+writing again. Logseq matches tag names without regard to case, so a retry of
+`person` returns an existing `Person` tag and its receipt shows the stored title.
+
+Its errors carry a label that an agent can match:
+
+- `rejected_before_write:` the title is invalid, an ordinary page already has
+  that title, or several native tags share the name. Nothing was written or
+  converted. `create_tag` never turns a page into a tag.
+- `unsupported_api:` the Logseq build does not expose the method. Nothing was
+  written. Create the tag in the Logseq UI and apply it with `add_tag`.
+- `outcome_unknown:` a write was sent and could not be confirmed, or the
+  active graph changed during the call. A tag with that title may now exist.
+  Run `create_tag` again with the same title and graph before writing
+  anything else; an existing tag is returned without another write.
+
+The graph is checked before and after each step. These checks are separate
+calls, so a graph switch between the final check and the write, or a switch
+away and back between two checks, is not detected.
 
 ## Validated baseline
 
@@ -84,3 +124,8 @@ which operations it supports.
   append order. A live meeting workflow and later rediscovery are still
   untested.
 - Tag and typed-property mutations have native fixture coverage only.
+- Native tag creation and lookup (`create_tag`, `get_tag`, `list_tags`) have
+  native fixture coverage only. Their desktop calls (`logseq.DB.createTag`,
+  `logseq.DB.getTagsByName` and `logseq.DB.getAllTags`) were confirmed in the
+  Logseq 2.0.4 source, not on an installed build. An unsupported build is
+  reported as `unsupported_api` rather than by a fallback.

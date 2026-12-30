@@ -111,6 +111,20 @@ struct TagArgs {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+struct TagTitleArgs {
+    graph: str
+    title: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ListTagsArgs {
+    graph: str
+    limit: u64 = 100
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 struct PropertyArgs {
     graph: str
     identity: str
@@ -149,6 +163,14 @@ fn handle(api: Desktop, call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Cli
             "search" => {
                 let args = call.decode<SearchArgs>()?
                 mcp.Tool.Result.text(std.json.encode(read_search(api, args)?))
+            }
+            "get_tag" => {
+                let args = call.decode<TagTitleArgs>()?
+                mcp.Tool.Result.text(std.json.encode(read_tag(api, args.graph, args.title)?))
+            }
+            "list_tags" => {
+                let args = call.decode<ListTagsArgs>()?
+                mcp.Tool.Result.text(std.json.encode(list_tags(api, args.graph, args.limit)?))
             }
             "append_note" => {
                 let args = call.decode<AppendArgs>()?
@@ -203,6 +225,10 @@ fn handle(api: Desktop, call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Cli
                 let args = call.decode<TagArgs>()?
                 mcp.Tool.Result.text(add_tag(api, args.graph, args.identity, args.tag)?)
             }
+            "create_tag" => {
+                let args = call.decode<TagTitleArgs>()?
+                mcp.Tool.Result.text(std.json.encode(create_tag(api, args.graph, args.title)?))
+            }
             "remove_tag" => {
                 let args = call.decode<TagArgs>()?
                 mcp.Tool.Result.text(remove_tag(api, args.graph, args.identity, args.tag)?)
@@ -253,6 +279,12 @@ fn tool_specs() -> Vec<ToolSpec> {
             description: "Search the active graph for matching pages and blocks.",
             fields: r#""query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}"#,
             required: r#""graph","query""# },
+        ToolSpec { name: "get_tag", write: false,
+            description: "Resolve a native tag by name. Distinguishes a tag from an ordinary page with the same title, and reports when several tags share the name. Does not create anything.",
+            fields: r#""title":{"type":"string","description":"Tag title"}"#, required: r#""graph","title""# },
+        ToolSpec { name: "list_tags", write: false,
+            description: "List native tags in the graph, up to `limit`. The order is Logseq's and is not stable across calls, so use get_tag to resolve one name.",
+            fields: r#""limit":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum tags to return"}"#, required: r#""graph""# },
         ToolSpec { name: "append_note", write: true,
             description: "Append and verify a note on an existing page. Reuse its UUID for retries.",
             fields: r#""page_uuid":{"type":"string"},"note_uuid":{"type":"string"},"text":{"type":"string"}"#,
@@ -294,6 +326,9 @@ fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec { name: "delete_page", write: true,
             description: "Delete a page and verify that it no longer exists.",
             fields: r#""identity":{"type":"string","description":"Page UUID"}"#, required: r#""graph","identity""# },
+        ToolSpec { name: "create_tag", write: true,
+            description: "Create a native tag and verify it by read-back. A matching existing tag is returned without another write; an ordinary page with the same title, or an ambiguous name, is a conflict. Safe to retry with the same title.",
+            fields: r#""title":{"type":"string","description":"Tag title. Cannot be empty or contain '/'"}"#, required: r#""graph","title""# },
         ToolSpec { name: "add_tag", write: true,
             description: "Add a tag to a page or block and verify it is present.",
             fields: r#""identity":{"type":"string","description":"Page title, page UUID, or block UUID"},"tag":{"type":"string"}"#,
@@ -313,8 +348,12 @@ fn tool_specs() -> Vec<ToolSpec> {
 
 fn spec_schema(spec: ToolSpec) -> str {
     if spec.fields == "" { return r#"{"type":"object","additionalProperties":false}"# }
+    // `graph` is added by this builder, so it is dropped from the row's own list, whether
+    // or not another required field follows it.
     let required = spec.required.replace("\"graph\",", "")
-    "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{$GRAPH_FIELD,${spec.fields}},\"required\":[\"graph\",${required}]}"
+    let required = if required == "\"graph\"" { "" } else { required }
+    let rest = if required == "" { "" } else { ",$required" }
+    "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{$GRAPH_FIELD,${spec.fields}},\"required\":[\"graph\"$rest]}"
 }
 
 fn tool_catalog() -> mcp.Catalog fails { mcp.Error } {
