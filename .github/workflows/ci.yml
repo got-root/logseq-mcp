@@ -108,13 +108,13 @@ jobs:
         run: |
           installer="$RUNNER_TEMP/blood-install.sh"
           curl -fsSL --retry 3 \
-            https://raw.githubusercontent.com/anomalyco/blood/635fdfc3b31d20361847ba01d5da6d3fd8193937/tools/install/install.sh \
+            https://raw.githubusercontent.com/anomalyco/blood/c3b7430d145ebedb7248e0b92a86780d14c8c211/tools/install/install.sh \
             -o "$installer"
           sh "$installer" --root "$HOME/.blood" --version "$BLOOD_VERSION" --repo "$BLOOD_TOOLCHAIN_REPO"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - uses: anomalyco/blood/.github/actions/setup-blood@635fdfc3b31d20361847ba01d5da6d3fd8193937 # v0.0.27
+      - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
         if: matrix.setup == 'action'
 
       - name: Fetch locked packages

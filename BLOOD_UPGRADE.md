@@ -167,6 +167,34 @@ this server:
   `src/smoke_tests.blood` opens its own `provide` inside `run_probes`, and
   `blood check` passed on the unchanged code.
 
+## What moved between 0.0.27 and 0.0.28
+
+No application or test source changes were needed. The migration preview
+reported `0 files would change`, and the build, check, lint, and all 25 native
+tests passed on the new toolchain, with 0 lint findings as on 0.0.27.
+
+The toolchain pin, the README prerequisite, the CI action pin, the CI
+installer URL, and all seven locked dependencies moved to release commit
+`c3b7430d145ebedb7248e0b92a86780d14c8c211`. The lockfile now names
+`refs/tags/v0.0.28` for `http`, `mcp`, and `tls`. Only the `tls` content hash
+changed; the other six stayed the same. No dependency edge, capability grant,
+or package version changed, and `blood pkg fetch` left the lockfile
+byte-identical.
+
+The compatibility review covered the published changes that could reach
+this server:
+
+- `crypto.openssl` and `tls.openssl` were removed in favor of AWS-LC. The
+  server has no dependency on either backend and uses `tls.Disabled` for its
+  plain-HTTP loopback desktop endpoint, so no backend migration was needed.
+- `ui.Input.Wheel`, `ui.engine.Ephemera`, and `ui.engine.ScrollAt` gained
+  fields. The server does not use `ui`.
+- `mcp` gained session, OAuth metadata, and task helpers. The server uses the
+  existing stateless request path and needed no source change.
+- The `otel` default `User-Agent`, `std.cli.report` exit status, `audio`, and
+  `ui` behavior changes do not reach this server. The expanded
+  `banned_knob_name` lint rule produced no new findings.
+
 ## Sources
 
 - Blood releases: `https://github.com/anomalyco/blood/releases`
