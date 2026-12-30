@@ -29,6 +29,16 @@ fn page_entity_id(page: std.json.Value) -> u64 fails { ApiError } {
     id
 }
 
+/// The two facts of a page that a block write needs: its UUID and its entity id.
+struct PageRef {
+    uuid: str
+    id: u64
+}
+
+fn page_ref(page: std.json.Value) -> PageRef fails { ApiError } {
+    PageRef { uuid: page_uuid(page)?, id: page_entity_id(page)? }
+}
+
 fn block_summary(block: std.json.Value) -> BlockIdentity fails { ApiError } {
     let .Some(uuid) = field(block, "uuid") else {
         fail ApiError { message: "Logseq did not return the block UUID" }
@@ -53,6 +63,8 @@ fn page_exists(api: Desktop, identity: str) -> Option<str> needs { http.Client }
 }
 
 /// A write response is not proof the change landed; every write is followed by a read-back.
+/// A write that Logseq refused to run because the method does not exist is reported by
+/// `write_failed`; any other failure may have reached the graph.
 fn write_call(api: Desktop, method: str, args: str) -> str needs { http.Client } {
     try {
         let _ = api.request(method, args)?
@@ -61,6 +73,110 @@ fn write_call(api: Desktop, method: str, args: str) -> str needs { http.Client }
         ApiError { message } => move message
     }
 }
+
+/// What every write tool returns. `outcome` is:
+/// - `verified`: a write was sent and read-back shows the requested state.
+/// - `already_satisfied`: read-back shows the requested state, so no write was sent.
+/// - `not_applied`: Logseq accepted a write, but read-back shows the requested state did
+///   not result. The state is known; the request was not achieved.
+/// `note` adds what an agent needs to know, such as an item being in Recycle.
+@derive(std.Json)
+struct Receipt {
+    outcome: str
+    @std.Json(omit_empty)
+    note: str
+    @std.Json(omit_empty)
+    block: Option<BlockIdentity>
+    @std.Json(omit_empty)
+    page: Option<std.json.Value>
+    @std.Json(omit_empty)
+    tag: Option<TagIdentity>
+}
+
+fn satisfied() -> Receipt {
+    Receipt { outcome: "already_satisfied", note: "", block: .None, page: .None, tag: .None }
+}
+
+fn satisfied_block(move block: BlockIdentity) -> Receipt {
+    Receipt { outcome: "already_satisfied", note: "", block: .Some(block), page: .None, tag: .None }
+}
+
+fn verified_block(move block: BlockIdentity) -> Receipt {
+    Receipt { outcome: "verified", note: "", block: .Some(block), page: .None, tag: .None }
+}
+
+fn verified_page(move page: std.json.Value) -> Receipt {
+    Receipt { outcome: "verified", note: "", block: .None, page: .Some(page), tag: .None }
+}
+
+fn not_applied(why: str, retry: str) -> Receipt {
+    Receipt { outcome: "not_applied", note: "$why. $retry", block: .None, page: .None, tag: .None }
+}
+
+/// A failure before any write is sent. Nothing in the graph changed.
+fn rejected(message: str) -> ApiError {
+    ApiError { message: "rejected_before_write: $message. Nothing was written." }
+}
+
+/// A failure before a write that may already carry its own label, such as `unsupported_api`.
+fn labelled(message: str) -> ApiError {
+    if message.starts_with("unsupported_api:") { return ApiError { message: message.clone() } }
+    rejected(message)
+}
+
+/// The graph check that stands on its own immediately before a write. A switch found here
+/// means nothing was written, so it is reported as a refusal before the write.
+fn confirm_graph(api: Desktop, graph: str) needs { http.Client } fails { ApiError } {
+    try {
+        api.require_graph(graph)?
+    } catch {
+        ApiError { message } => fail rejected(message)
+    }
+}
+
+/// Argument checks for write tools. A bad argument is refused before anything is read or
+/// written, and is reported with the same label as any other refusal before a write.
+fn write_uuid(value: str, label: str) fails { ApiError } {
+    try {
+        require_uuid(value, label)?
+    } catch {
+        ApiError { message } => fail rejected(message)
+    }
+}
+
+fn write_title(title: str) fails { ApiError } {
+    try {
+        require_title(title)?
+    } catch {
+        ApiError { message } => fail rejected(message)
+    }
+}
+
+/// What a write was aimed at, and how to retry it: the material for reporting its result.
+struct WriteTarget {
+    method: str
+    target: str
+    retry: str
+}
+
+/// A write was sent and its result could not be confirmed. The graph may have changed.
+fn unknown(aim: WriteTarget, detail: str) -> ApiError {
+    ApiError {
+        message: "outcome_unknown: ${aim.method} was sent for ${aim.target} and the result could not be confirmed ($detail). ${aim.retry}"
+    }
+}
+
+/// Classifies a write call that did not answer successfully.
+fn write_failed(aim: WriteTarget, outcome: str) -> ApiError {
+    if unsupported(outcome) {
+        return ApiError {
+            message: "unsupported_api: this Logseq build does not expose ${aim.method} ($outcome). Nothing was written."
+        }
+    }
+    unknown(aim, outcome)
+}
+
+const REREAD: str = "Read the target again before retrying. Retrying with the same identifiers does not duplicate the change."
 
 // ---------- Reads ----------
 
@@ -100,139 +216,221 @@ fn read_search(api: Desktop, args: SearchArgs) -> std.json.Value needs { http.Cl
 
 // ---------- Block writes ----------
 
-@derive(std.Json)
-struct AppendReceipt {
-    note_uuid: str
-    already_present: bool
-}
-
-fn append_note(api: Desktop, args: AppendArgs) -> AppendReceipt needs { http.Client } fails { ApiError } {
-    require_uuid(args.page_uuid, "Page UUID")?
-    require_uuid(args.note_uuid, "Note UUID")?
+fn append_note(api: Desktop, args: AppendArgs) -> Receipt needs { http.Client } fails { ApiError } {
+    write_uuid(args.page_uuid, "Page UUID")?
+    write_uuid(args.note_uuid, "Note UUID")?
     if args.page_uuid == args.note_uuid || args.text.trim() == "" {
-        fail ApiError { message: "Supply distinct page and note UUIDs and nonempty text" }
+        fail rejected("supply distinct page and note UUIDs and nonempty text")
     }
-    api.require_graph(args.graph)?
-    let target = api.page(args.page_uuid)?
-    if page_uuid(target)? != args.page_uuid {
-        fail ApiError { message: "Logseq returned a different target UUID" }
-    }
-    let expected_parent = page_entity_id(target)?
     let page_arg = std.json.encode(args.page_uuid)
     let note_arg = std.json.encode(args.note_uuid)
-    let existing = api.request("logseq.DB.getBlock", "[$note_arg]")?
-    if !existing.root().is_null() {
-        let found = block_summary(existing.to_value())?
-        if found.uuid != args.note_uuid || found.content != args.text || found.parent_id != expected_parent {
-            fail ApiError { message: "Existing note UUID conflicts with the requested content or parent" }
+    let aim = WriteTarget { method: "logseq.Editor.appendBlockInPage", target: "note ${args.note_uuid} on page ${args.page_uuid}", retry: "Reuse the same note UUID when retrying. $REREAD" }
+    let expected_parent = try {
+        api.require_graph(args.graph)?
+        let target_page = api.page(args.page_uuid)?
+        refuse_recycled(target_page, args.page_uuid, "page")?
+        let expected_parent = page_entity_id(target_page)?
+        if page_uuid(target_page)? != args.page_uuid {
+            fail ApiError { message: "Logseq returned a different target UUID" }
         }
         api.require_graph(args.graph)?
-        return AppendReceipt { note_uuid: args.note_uuid.clone(), already_present: true }
+        expected_parent
+    } catch {
+        ApiError { message } => fail rejected(message)
+    }
+    try {
+        let existing = api.request("logseq.DB.getBlock", "[$note_arg]")?
+        if !existing.root().is_null() {
+            refuse_recycled(existing.to_value(), args.note_uuid, "block")?
+            let found = block_summary(existing.to_value())?
+            if found.uuid != args.note_uuid || found.content != args.text || found.parent_id != expected_parent {
+                fail ApiError { message: "existing note UUID conflicts with the requested content or parent" }
+            }
+            api.require_graph(args.graph)?
+            return Receipt { outcome: "already_satisfied", note: "", block: .Some(found), page: .None, tag: .None }
+        }
+    } catch {
+        ApiError { message } => fail rejected(message)
     }
     let text_arg = std.json.encode(args.text)
-    api.require_graph(args.graph)?
+    confirm_graph(api, args.graph)?
     let outcome = write_call(api, "logseq.Editor.appendBlockInPage",
                              "[$page_arg,$text_arg,{\"customUUID\":$note_arg}]")
-    try {
+    if outcome != "Logseq responded to the write." { fail write_failed(aim, outcome) }
+    let result = try {
         api.require_graph(args.graph)?
         let result = api.request("logseq.DB.getBlock", "[$note_arg]")?
         api.require_graph(args.graph)?
+        result
+    } catch {
+        ApiError { message } => fail unknown(aim, message)
+    }
+    try {
         let found = block_summary(result.to_value())?
         if found.uuid != args.note_uuid || found.content != args.text || found.parent_id != expected_parent {
-            fail ApiError { message: "Note was not found as requested" }
+            fail ApiError { message: "the note was not found with the requested content and parent" }
         }
+        verified_block(found)
     } catch {
-        ApiError { .. } => fail ApiError {
-            message: "Append outcome could not be verified. Reuse the same note UUID if retrying. $outcome"
-        }
+        ApiError { message } => not_applied("Logseq accepted the write, but $message", aim.retry)
     }
-    AppendReceipt { note_uuid: args.note_uuid.clone(), already_present: false }
 }
 
-fn append_block(api: Desktop, args: PageBlockArgs, prepend: bool) -> BlockIdentity
+/// An item in Recycle still exists under its UUID. A write that would change it, or reuse
+/// its UUID, is refused before anything is sent: restore the item in Logseq first.
+fn refuse_recycled(entity: std.json.Value, id: str, kind: str) fails { ApiError } {
+    if number(entity, ":logseq.property/deleted-at") is .Some(_) {
+        fail ApiError { message: "$kind $id is in Recycle. It still exists there; restore it in Logseq before changing it" }
+    }
+}
+
+/// The block already exists when a write is attempted: a matching one that is not in
+/// Recycle satisfies the request without a write, and a different one is a conflict.
+fn existing_block(found: std.json.Value, uuid: str, parent_id: u64, content: str) -> Receipt fails { ApiError } {
+    try {
+        refuse_recycled(found, uuid, "block")?
+        let summary = checked_block(found, uuid, parent_id, content)?
+        Receipt { outcome: "already_satisfied", note: "", block: .Some(summary), page: .None, tag: .None }
+    } catch {
+        ApiError { message } => fail rejected(message)
+    }
+}
+
+fn append_block(api: Desktop, args: PageBlockArgs, prepend: bool) -> Receipt
     needs { http.Client } fails { ApiError }
 {
-    require_uuid(args.uuid, "Block UUID")?
+    write_uuid(args.uuid, "Block UUID")?
     if args.content.trim() == "" {
-        fail ApiError { message: "Block content is required" }
+        fail rejected("block content is required")
     }
-    let target = resolve_page(api, args.graph, args.page)?
-    let target_uuid = page_uuid(target)?
-    let target_id = page_entity_id(target)?
-    if block_if_present(api, args.uuid)? is .Some(found) {
+    let aim = WriteTarget { method: "", target: "block ${args.uuid} on page ${args.page}", retry: "Reuse the same block UUID when retrying. $REREAD" }
+    let target = try {
+        let found = resolve_page(api, args.graph, args.page)?
+        refuse_recycled(found, args.page, "page")?
+        page_ref(found)?
+    } catch {
+        ApiError { message } => fail rejected(message) }
+    let page_arg = std.json.encode(target.uuid)
+    let existing = try {
+        let existing = block_if_present(api, args.uuid)?
         api.require_graph(args.graph)?
-        return checked_block(found, args.uuid, target_id, args.content)?
+        existing
+    } catch {
+        ApiError { message } => fail rejected(message) }
+    if existing is .Some(found) {
+        return existing_block(found, args.uuid, target.id, args.content)?
     }
-    let page_arg = std.json.encode(target_uuid)
     let text_arg = std.json.encode(args.content)
     let uuid_arg = std.json.encode(args.uuid)
     let method = if prepend { "logseq.Editor.prependBlockInPage" } else { "logseq.Editor.appendBlockInPage" }
-    api.require_graph(args.graph)?
+    aim.method = method.clone()
     let outcome = write_call(api, method, "[$page_arg,$text_arg,{\"customUUID\":$uuid_arg}]")
-    written_block(api, args.graph, args.uuid, target_id, args.content, outcome)?
+    if outcome != "Logseq responded to the write." { fail write_failed(aim, outcome) }
+    written_block(api, args.graph, args.uuid, target.id, args.content, aim)?
 }
 
-fn insert_block(api: Desktop, args: InsertBlockArgs) -> BlockIdentity
+fn insert_block(api: Desktop, args: InsertBlockArgs) -> Receipt
     needs { http.Client } fails { ApiError }
 {
-    require_uuid(args.uuid, "Block UUID")?
-    require_uuid(args.target_uuid, "Target UUID")?
+    write_uuid(args.uuid, "Block UUID")?
+    write_uuid(args.target_uuid, "Target UUID")?
     if args.content.trim() == "" {
-        fail ApiError { message: "Block content is required" }
+        fail rejected("block content is required")
     }
-    api.require_graph(args.graph)?
-    let target = api.block(args.target_uuid, false)?
-    let expected_parent = if args.sibling { parent_entity_id(target) ?? 0 } else { number(target, "id") ?? 0 }
-    if expected_parent == 0 || args.target_uuid == args.uuid {
-        fail ApiError { message: "Cannot verify the requested insertion parent" }
-    }
-    if block_if_present(api, args.uuid)? is .Some(found) {
+    let aim = WriteTarget { method: "logseq.Editor.insertBlock", target: "block ${args.uuid} next to ${args.target_uuid}", retry: "Reuse the same block UUID when retrying. $REREAD" }
+    let expected_parent = try {
         api.require_graph(args.graph)?
-        return checked_block(found, args.uuid, expected_parent, args.content)?
+        let target_block = api.block(args.target_uuid, false)?
+        let expected_parent = if args.sibling { parent_entity_id(target_block) ?? 0 } else { number(target_block, "id") ?? 0 }
+        if expected_parent == 0 || args.target_uuid == args.uuid {
+            fail ApiError { message: "cannot verify the requested insertion parent" }
+        }
+        refuse_recycled(target_block, args.target_uuid, "block")?
+        api.require_graph(args.graph)?
+        expected_parent
+    } catch {
+        ApiError { message } => fail rejected(message)
+    }
+    let existing = try {
+        let existing = block_if_present(api, args.uuid)?
+        api.require_graph(args.graph)?
+        existing
+    } catch {
+        ApiError { message } => fail rejected(message) }
+    if existing is .Some(found) {
+        return existing_block(found, args.uuid, expected_parent, args.content)?
     }
     let target_arg = std.json.encode(args.target_uuid)
     let text_arg = std.json.encode(args.content)
     let uuid_arg = std.json.encode(args.uuid)
     let options = "{\"customUUID\":$uuid_arg,\"sibling\":${args.sibling},\"before\":${args.before}}"
-    api.require_graph(args.graph)?
     let outcome = write_call(api, "logseq.Editor.insertBlock", "[$target_arg,$text_arg,$options]")
-    written_block(api, args.graph, args.uuid, expected_parent, args.content, outcome)?
+    if outcome != "Logseq responded to the write." { fail write_failed(aim, outcome) }
+    written_block(api, args.graph, args.uuid, expected_parent, args.content, aim)?
 }
 
-fn update_block(api: Desktop, graph: str, uuid: str, content: str) -> BlockIdentity
+fn update_block(api: Desktop, graph: str, uuid: str, content: str) -> Receipt
     needs { http.Client } fails { ApiError }
 {
-    require_uuid(uuid, "Block UUID")?
+    write_uuid(uuid, "Block UUID")?
     if content.trim() == "" {
-        fail ApiError { message: "Block content is required" }
+        fail rejected("block content is required")
     }
-    api.require_graph(graph)?
-    let before = block_summary(api.block(uuid, false)?)?
+    let aim = WriteTarget { method: "logseq.Editor.updateBlock", target: "block ${uuid}", retry: REREAD.clone() }
+    let before = try {
+        api.require_graph(graph)?
+        let block = api.block(uuid, false)?
+        let summary = block_summary(block)?
+        api.require_graph(graph)?
+        refuse_recycled(block, uuid, "block")?
+        summary
+    } catch {
+        ApiError { message } => fail rejected(message) }
+    if before.content == content { return satisfied_block(before) }
     let uuid_arg = std.json.encode(uuid)
     let text_arg = std.json.encode(content)
-    api.require_graph(graph)?
     let outcome = write_call(api, "logseq.Editor.updateBlock", "[$uuid_arg,$text_arg]")
-    written_block(api, graph, uuid, before.parent_id, content, outcome)?
+    if outcome != "Logseq responded to the write." { fail write_failed(aim, outcome) }
+    written_block(api, graph, uuid, before.parent_id, content, aim)?
 }
 
-fn delete_block(api: Desktop, graph: str, uuid: str) -> str needs { http.Client } fails { ApiError } {
-    require_uuid(uuid, "Block UUID")?
-    api.require_graph(graph)?
-    let before = api.block(uuid, false)?
-    if field(before, "uuid") != .Some(uuid.clone()) || has(before, "name") {
-        fail ApiError { message: "Logseq did not return the requested block" }
-    }
+/// Deletes a block. Logseq may move it to Recycle instead of removing it; a recycled block
+/// still exists under its UUID.
+fn delete_block(api: Desktop, graph: str, uuid: str) -> Receipt needs { http.Client } fails { ApiError } {
+    write_uuid(uuid, "Block UUID")?
+    let aim = WriteTarget { method: "logseq.Editor.removeBlock", target: "block ${uuid}", retry: REREAD.clone() }
+    try {
+        api.require_graph(graph)?
+        let present = block_if_present(api, uuid)?
+        api.require_graph(graph)?
+        if present is .Some(before) {
+            if field(before, "uuid") != .Some(uuid.clone()) || has(before, "name") {
+                fail ApiError { message: "Logseq did not return the requested block" }
+            }
+            if recycled(before, uuid) {
+                fail ApiError { message: "the block is already in Recycle. It still exists under its UUID; this tool does not purge it" }
+            }
+        }
+        if present is .None { return satisfied() }
+    } catch {
+        ApiError { message } => fail rejected(message) }
     let arg = std.json.encode(uuid)
-    api.require_graph(graph)?
     let outcome = write_call(api, "logseq.Editor.removeBlock", "[$arg]")
-    api.require_graph(graph)?
-    let found = block_if_present(api, uuid)?
-    api.require_graph(graph)?
-    if found is .Some(block) {
-        if recycled(block, uuid) { return "Block moved to Recycle" }
-        fail ApiError { message: "Block could not be verified as deleted. $outcome" }
+    if outcome != "Logseq responded to the write." { fail write_failed(aim, outcome) }
+    try {
+        api.require_graph(graph)?
+        let found = block_if_present(api, uuid)?
+        api.require_graph(graph)?
+        if found is .Some(block) {
+            if recycled(block, uuid) {
+                return Receipt { outcome: "verified", note: "Block moved to Recycle. It still exists under its UUID and is not permanently deleted.", block: .None, page: .None, tag: .None }
+            }
+            return not_applied("Logseq accepted the delete but the block is still present", aim.retry)
+        }
+        Receipt { outcome: "verified", note: "", block: .None, page: .None, tag: .None }
+    } catch {
+        ApiError { message } => fail unknown(aim, message)
     }
-    "Block deleted"
 }
 
 fn block_if_present(api: Desktop, uuid: str) -> Option<std.json.Value> needs { http.Client } fails { ApiError } {
@@ -250,20 +448,24 @@ fn checked_block(found: std.json.Value, uuid: str, parent_id: u64, content: str)
     move summary
 }
 
-/// Reads the block back after a write. A failed or absent read-back is reported as unverified
-/// rather than success; callers reuse the same UUID to retry without duplicating.
-fn written_block(api: Desktop, graph: str, uuid: str, parent_id: u64, content: str, outcome: str) -> BlockIdentity
+/// Reads the block back after a write. A failed read is reported as an unknown outcome,
+/// never as success; a successful read that differs is `not_applied`. Callers reuse the
+/// same UUID to retry without duplicating.
+fn written_block(api: Desktop, graph: str, uuid: str, parent_id: u64, content: str, aim: WriteTarget) -> Receipt
     needs { http.Client } fails { ApiError }
 {
-    try {
+    let found = try {
         api.require_graph(graph)?
         let found = api.block(uuid, false)?
         api.require_graph(graph)?
-        checked_block(found, uuid, parent_id, content)?
+        found
     } catch {
-        ApiError { message } => fail ApiError {
-            message: "Write could not be verified. Reuse the same UUID if retrying. $outcome $message"
-        }
+        ApiError { message } => fail unknown(aim, message)
+    }
+    try {
+        verified_block(checked_block(found, uuid, parent_id, content)?)
+    } catch {
+        ApiError { message } => not_applied("Logseq accepted the write, but $message", aim.retry)
     }
 }
 
@@ -275,51 +477,73 @@ fn require_title(title: str) fails { ApiError } {
     }
 }
 
+/// What a request meets when a page in Recycle still owns its title: Logseq would restore
+/// the recycled page, with its old content and UUID, instead of making a new one.
+const RECYCLED_ON_CREATE: str = "Logseq would restore that page, with its old content and UUID, instead of creating a new one. Restore it or delete it permanently in Logseq, or choose another title"
+
+/// What a repeat delete meets: the page is already in Recycle, and deleting does not purge.
+const RECYCLED_ON_DELETE: str = "It is already in Recycle; delete_page does not purge it. Restore it or delete it permanently in Logseq"
+
+/// Refuses the request when `page` is in Recycle. `consequence` says what the caller's
+/// operation would do or fail to do, because a recycled page still exists under its UUID.
+fn reject_recycled(page: std.json.Value, title: str, consequence: str) fails { ApiError } {
+    if number(page, ":logseq.property/deleted-at") is .Some(_) {
+        let uuid = field(page, "uuid") ?? "unknown"
+        fail ApiError {
+            message: "a page named '$title' is in Recycle under UUID $uuid. $consequence"
+        }
+    }
+}
+
 /// Creates a sub-page by appending `Title #Page` under the parent page.
 /// The API's createPage has no parent option, so this is the only creation path that nests.
-fn create_sub_page(api: Desktop, move args: CreatePageArgs) -> std.json.Value
+fn create_sub_page(api: Desktop, move args: CreatePageArgs) -> Receipt
     needs { http.Client } fails { ApiError }
 {
-    require_uuid(args.uuid, "Page UUID")?
-    require_title(args.title)?
-    let parent_page = resolve_page(api, args.graph, args.parent)?
-    let parent_uuid = page_uuid(parent_page)?
-    let expected_parent = page_entity_id(parent_page)?
-    match page_exists(api, args.uuid)? {
-        .Some(_) => {
+    write_uuid(args.uuid, "Page UUID")?
+    write_title(args.title)?
+    let aim = WriteTarget { method: "logseq.Editor.appendBlockInPage", target: "page '${args.title}' as ${args.uuid} under ${args.parent}", retry: "Reuse the same UUID when retrying. $REREAD" }
+    let parent = try {
+        let found = resolve_page(api, args.graph, args.parent)?
+        refuse_recycled(found, args.parent, "page")?
+        page_ref(found)?
+    } catch {
+        ApiError { message } => fail rejected(message)
+    }
+    let parent_uuid = parent.uuid
+    try {
+        if page_exists(api, args.uuid)? is .Some(_) {
             let found = api.page(args.uuid)?
             api.require_graph(args.graph)?
+            reject_recycled(found, args.title, RECYCLED_ON_CREATE)?
             if field(found, "uuid") == .Some(args.uuid.clone()) && field(found, "title") == .Some(args.title.clone())
                 && page_parent_uuid(found) == .Some(parent_uuid.clone()) {
-                return found
+                return Receipt { outcome: "already_satisfied", note: "", block: .None, page: .Some(found), tag: .None }
             }
-            fail ApiError { message: "That UUID already exists with a different title or parent" }
+            fail ApiError { message: "that UUID already exists with a different title or parent" }
         }
-        .None => ()
+    } catch {
+        ApiError { message } => fail rejected(message)
     }
     let parent_arg = std.json.encode(parent_uuid)
     let text_arg = std.json.encode("${args.title} #Page")
     let uuid_arg = std.json.encode(args.uuid)
-    api.require_graph(args.graph)?
+    confirm_graph(api, args.graph)?
     let outcome = write_call(api, "logseq.Editor.appendBlockInPage", "[$parent_arg,$text_arg,{\"customUUID\":$uuid_arg}]")
-    try {
+    if outcome != "Logseq responded to the write." { fail write_failed(aim, outcome) }
+    let found = try {
         api.require_graph(args.graph)?
         let found = api.page(args.uuid)?
-        let found_uuid = page_uuid(found)?
         api.require_graph(args.graph)?
-        if found_uuid != args.uuid || page_parent_uuid(found) != .Some(parent_uuid.clone())
-            || parent_entity_id(found) != .Some(expected_parent) {
-            fail ApiError { message: "Page was created but its parent could not be verified" }
-        }
-        if field(found, "title") != .Some(args.title) {
-            fail ApiError { message: "Page was created with an unexpected title" }
-        }
         found
     } catch {
-        ApiError { message } => fail ApiError {
-            message: "Page creation could not be verified. Reuse the same UUID if retrying. $outcome $message"
-        }
+        ApiError { message } => fail unknown(aim, message)
     }
+    if field(found, "uuid") != .Some(args.uuid.clone()) || page_parent_uuid(found) != .Some(parent_uuid.clone())
+        || parent_entity_id(found) != .Some(parent.id) || field(found, "title") != .Some(args.title.clone()) {
+        return not_applied("the page was created with an unexpected UUID, title or parent", aim.retry)
+    }
+    verified_page(found)
 }
 
 fn page_parent_uuid(page: std.json.Value) -> Option<str> {
@@ -328,119 +552,181 @@ fn page_parent_uuid(page: std.json.Value) -> Option<str> {
 }
 
 /// Creates a top-level page. The API has no parent-at-creation option.
-fn create_top_page(api: Desktop, graph: str, move title: str, move uuid: str) -> std.json.Value
+fn create_top_page(api: Desktop, graph: str, move title: str, move uuid: str) -> Receipt
     needs { http.Client } fails { ApiError } {
-    require_uuid(uuid, "Page UUID")?
-    require_title(title)?
-    api.require_graph(graph)?
-    match page_exists(api, title)? {
-        .Some(existing) => {
+    write_uuid(uuid, "Page UUID")?
+    write_title(title)?
+    let aim = WriteTarget { method: "logseq.Editor.createPage", target: "page '$title' as $uuid", retry: "Reuse the same UUID when retrying. $REREAD" }
+    try {
+        api.require_graph(graph)?
+        if page_exists(api, title)? is .Some(existing) {
             let found = api.page(title)?
             api.require_graph(graph)?
+            reject_recycled(found, title, RECYCLED_ON_CREATE)?
             if existing == uuid && field(found, "uuid") == .Some(uuid.clone()) {
-                return found
+                return Receipt { outcome: "already_satisfied", note: "", block: .None, page: .Some(found), tag: .None }
             }
-            fail ApiError { message: "A page with that title already exists with a different UUID" }
+            fail ApiError { message: "a page with that title already exists under a different UUID ($existing)" }
         }
-        .None => ()
+    } catch {
+        ApiError { message } => fail rejected(message)
     }
     let title_arg = std.json.encode(title)
     let options = "{\"customUUID\":${std.json.encode(uuid)},\"redirect\":false}"
-    api.require_graph(graph)?
+    confirm_graph(api, graph)?
     let outcome = write_call(api, "logseq.Editor.createPage", "[$title_arg,null,$options]")
-    try {
+    if outcome != "Logseq responded to the write." { fail write_failed(aim, outcome) }
+    let created = try {
         api.require_graph(graph)?
-        let found = api.page(uuid)?
+        let created: Option<std.json.Value> = if page_exists(api, uuid)? is .Some(_) { .Some(api.page(uuid)?) } else { .None }
         api.require_graph(graph)?
-        if page_uuid(found)? != uuid || field(found, "title") != .Some(title.clone()) {
-            fail ApiError { message: "Page was created with an unexpected UUID or title" }
-        }
-        found
+        created
     } catch {
-        ApiError { message } => fail ApiError {
-            message: "Page creation could not be verified. Reuse the same UUID if retrying. $outcome $message"
-        }
+        ApiError { message } => fail unknown(aim, message)
     }
+    if created is .None {
+        // No page under the requested UUID. A same-title page in Recycle is restored by
+        // Logseq's createPage under its old UUID, which read-back shows here.
+        let other = try {
+            page_exists(api, title)?
+        } catch {
+            ApiError { message } => fail unknown(aim, message)
+        }
+        let why = if other is .Some(other_uuid) {
+            "a page with that title exists under UUID $other_uuid; Logseq may have restored it from Recycle instead of creating a new page"
+        } else { "no page exists under the requested UUID" }
+        return not_applied(why, aim.retry)
+    }
+    let .Some(found) = created else { return not_applied("no page exists under the requested UUID", aim.retry) }
+    if field(found, "uuid") != .Some(uuid.clone()) || field(found, "title") != .Some(title.clone()) {
+        return not_applied("the page was created with an unexpected UUID or title", aim.retry)
+    }
+    verified_page(found)
 }
 
-fn move_block(api: Desktop, args: MoveArgs) -> BlockIdentity needs { http.Client } fails { ApiError } {
-    require_uuid(args.source_uuid, "Source UUID")?
-    require_uuid(args.target_uuid, "Target UUID")?
+fn move_block(api: Desktop, args: MoveArgs) -> Receipt needs { http.Client } fails { ApiError } {
+    write_uuid(args.source_uuid, "Source UUID")?
+    write_uuid(args.target_uuid, "Target UUID")?
     if args.source_uuid == args.target_uuid {
-        fail ApiError { message: "Source and target must differ" }
+        fail rejected("source and target must differ")
     }
-    api.require_graph(args.graph)?
-    let source = api.block(args.source_uuid, false)?
-    if has(source, "name") {
-        fail ApiError { message: "Source is a page; use the page move operation" }
+    let aim = WriteTarget { method: "logseq.Editor.moveBlock", target: "block ${args.source_uuid} under ${args.target_uuid}", retry: REREAD.clone() }
+    let before = try {
+        api.require_graph(args.graph)?
+        let source = api.block(args.source_uuid, false)?
+        api.require_graph(args.graph)?
+        if has(source, "name") {
+            fail ApiError { message: "source is a page; use move_page" }
+        }
+        refuse_recycled(source, args.source_uuid, "block")?
+        block_summary(source)?
+    } catch {
+        ApiError { message } => fail rejected(message)
     }
-    let before = block_summary(source)?
-    let target = api.block(args.target_uuid, false)?
-    let expected_parent = page_entity_id(target)?
-    api.require_graph(args.graph)?
-    if before.uuid != args.source_uuid || field(target, "uuid") != .Some(args.target_uuid.clone()) {
-        fail ApiError { message: "Logseq returned different source or target UUIDs" }
+    let expected_parent = try {
+        let target_block = api.block(args.target_uuid, false)?
+        api.require_graph(args.graph)?
+        if field(target_block, "uuid") != .Some(args.target_uuid.clone()) {
+            fail ApiError { message: "Logseq returned a different target UUID" }
+        }
+        refuse_recycled(target_block, args.target_uuid, "block")?
+        page_entity_id(target_block)?
+    } catch {
+        ApiError { message } => fail rejected(message)
     }
-    if before.parent_id == expected_parent { return before }
+    if before.uuid != args.source_uuid {
+        fail rejected("Logseq returned a different source UUID")
+    }
+    if before.parent_id == expected_parent {
+        return Receipt { outcome: "already_satisfied", note: "", block: .Some(before), page: .None, tag: .None }
+    }
     let source_arg = std.json.encode(args.source_uuid)
     let target_arg = std.json.encode(args.target_uuid)
     let outcome = write_call(api, "logseq.Editor.moveBlock", "[$source_arg,$target_arg,{\"children\":true}]")
-    written_block(api, args.graph, args.source_uuid, expected_parent, before.content, outcome)?
+    if outcome != "Logseq responded to the write." { fail write_failed(aim, outcome) }
+    written_block(api, args.graph, args.source_uuid, expected_parent, before.content, aim)?
 }
 
 /// Moves a page under another page and verifies the reported parent UUID.
-fn move_under(api: Desktop, graph: str, source_uuid: str, target_uuid: str) -> std.json.Value
+fn move_under(api: Desktop, graph: str, source_uuid: str, target_uuid: str) -> Receipt
     needs { http.Client } fails { ApiError } {
-    require_uuid(source_uuid, "Source UUID")?
-    require_uuid(target_uuid, "Target UUID")?
+    write_uuid(source_uuid, "Source UUID")?
+    write_uuid(target_uuid, "Target UUID")?
     if source_uuid == target_uuid {
-        fail ApiError { message: "Source and target must differ" }
+        fail rejected("source and target must differ")
     }
-    api.require_graph(graph)?
-    let source = api.page(source_uuid)?
-    let target = api.page(target_uuid)?
-    api.require_graph(graph)?
-    if page_uuid(source)? != source_uuid || page_uuid(target)? != target_uuid {
-        fail ApiError { message: "Logseq returned different page UUIDs" }
+    let aim = WriteTarget { method: "logseq.Editor.moveBlock", target: "page $source_uuid under $target_uuid", retry: REREAD.clone() }
+    let source = try {
+        api.require_graph(graph)?
+        let source = api.page(source_uuid)?
+        let target_page = api.page(target_uuid)?
+        api.require_graph(graph)?
+        if page_uuid(source)? != source_uuid || page_uuid(target_page)? != target_uuid {
+            fail ApiError { message: "Logseq returned different page UUIDs" }
+        }
+        refuse_recycled(source, source_uuid, "page")?
+        refuse_recycled(target_page, target_uuid, "page")?
+        source
+    } catch {
+        ApiError { message } => fail rejected(message)
     }
     if page_parent_uuid(source) == .Some(target_uuid.clone()) {
-        return source
+        return Receipt { outcome: "already_satisfied", note: "", block: .None, page: .Some(source), tag: .None }
     }
     let source_arg = std.json.encode(source_uuid)
     let target_arg = std.json.encode(target_uuid)
     let outcome = write_call(api, "logseq.Editor.moveBlock", "[$source_arg,$target_arg,{\"children\":true}]")
-    try {
+    if outcome != "Logseq responded to the write." { fail write_failed(aim, outcome) }
+    let moved = try {
         api.require_graph(graph)?
         let moved = api.page(source_uuid)?
         api.require_graph(graph)?
-        if page_uuid(moved)? != source_uuid || page_parent_uuid(moved) != .Some(target_uuid.clone()) {
-            fail ApiError { message: "Page move did not take effect" }
-        }
         moved
     } catch {
-        ApiError { message } => fail ApiError {
-            message: "Page move could not be verified. $outcome $message"
-        }
+        ApiError { message } => fail unknown(aim, message)
     }
+    if field(moved, "uuid") != .Some(source_uuid.clone()) || page_parent_uuid(moved) != .Some(target_uuid.clone()) {
+        return not_applied("the page is not under the requested parent after the move", aim.retry)
+    }
+    verified_page(moved)
 }
 
-fn delete_page(api: Desktop, graph: str, identity: str) -> str needs { http.Client } fails { ApiError } {
-    require_uuid(identity, "Page UUID")?
-    api.require_graph(graph)?
-    let page = api.page(identity)?
-    let uuid = page_uuid(page)?
-    if uuid != identity { fail ApiError { message: "Logseq returned a different page UUID" } }
-    let arg = std.json.encode(uuid)
-    api.require_graph(graph)?
-    let outcome = write_call(api, "logseq.Editor.deletePage", "[$arg]")
-    api.require_graph(graph)?
-    let found = api.request("logseq.DB.getPage", "[$arg]")?
-    api.require_graph(graph)?
-    if !found.root().is_null() {
-        if recycled(found.to_value(), uuid) { return "Page moved to Recycle" }
-        fail ApiError { message: "Page delete could not be verified. $outcome" }
+/// Deletes a page. Logseq moves pages to Recycle rather than removing them: a recycled
+/// page still exists under its UUID and keeps its title.
+fn delete_page(api: Desktop, graph: str, identity: str) -> Receipt needs { http.Client } fails { ApiError } {
+    write_uuid(identity, "Page UUID")?
+    let aim = WriteTarget { method: "logseq.Editor.deletePage", target: "page $identity", retry: REREAD.clone() }
+    try {
+        api.require_graph(graph)?
+        let present = page_exists(api, identity)?
+        if present is .Some(uuid) {
+            let page = api.page(identity)?
+            api.require_graph(graph)?
+            if uuid != identity { fail ApiError { message: "Logseq returned a different page UUID" } }
+            reject_recycled(page, field(page, "title") ?? identity, RECYCLED_ON_DELETE)?
+        }
+        if present is .None { return satisfied() }
+    } catch {
+        ApiError { message } => fail rejected(message)
     }
-    "Page deleted"
+    let arg = std.json.encode(identity)
+    let outcome = write_call(api, "logseq.Editor.deletePage", "[$arg]")
+    if outcome != "Logseq responded to the write." { fail write_failed(aim, outcome) }
+    try {
+        api.require_graph(graph)?
+        let found = api.request("logseq.DB.getPage", "[$arg]")?
+        api.require_graph(graph)?
+        if !found.root().is_null() {
+            let page = found.to_value()
+            if recycled(page, identity) {
+                return Receipt { outcome: "verified", note: "Page moved to Recycle. It still exists under its UUID and keeps its title; it is not permanently deleted.", block: .None, page: .None, tag: .None }
+            }
+            return not_applied("Logseq accepted the delete, but the page is still present", aim.retry)
+        }
+    } catch {
+        ApiError { message } => fail unknown(aim, message)
+    }
+    Receipt { outcome: "verified", note: "", block: .None, page: .None, tag: .None }
 }
 
 fn recycled(entity: std.json.Value, uuid: str) -> bool {
@@ -448,28 +734,45 @@ fn recycled(entity: std.json.Value, uuid: str) -> bool {
         && number(entity, ":logseq.property/deleted-at") is .Some(_)
 }
 
-fn rename_page(api: Desktop, graph: str, identity: str, title: str) -> std.json.Value needs { http.Client } fails { ApiError } {
-    require_title(title)?
-    api.require_graph(graph)?
-    let page = api.page(identity)?
-    let uuid = page_uuid(page)?
+fn rename_page(api: Desktop, graph: str, identity: str, title: str) -> Receipt needs { http.Client } fails { ApiError } {
+    write_title(title)?
+    let aim = WriteTarget { method: "logseq.Editor.renamePage", target: "page $identity to title '$title'", retry: REREAD.clone() }
+    let page = try {
+        api.require_graph(graph)?
+        let page = api.page(identity)?
+        api.require_graph(graph)?
+        refuse_recycled(page, identity, "page")?
+        page
+    } catch {
+        ApiError { message } => fail rejected(message)
+    }
+    // The title is read first, so a page already holding it is reported without a write.
+    if field(page, "title") == .Some(title.clone()) {
+        return Receipt { outcome: "already_satisfied", note: "", block: .None, page: .Some(page), tag: .None }
+    }
+    let uuid = try {
+        page_uuid(page)?
+    } catch {
+        ApiError { message } => fail rejected(message)
+    }
     let uuid_arg = std.json.encode(uuid)
     let title_arg = std.json.encode(title)
-    api.require_graph(graph)?
     let outcome = write_call(api, "logseq.Editor.renamePage", "[$uuid_arg,$title_arg]")
-    try {
+    if outcome != "Logseq responded to the write." { fail write_failed(aim, outcome) }
+    let renamed = try {
         api.require_graph(graph)?
-        let found = api.page(title)?
+        let renamed: Option<std.json.Value> = if page_exists(api, title)? is .Some(_) { .Some(api.page(title)?) } else { .None }
         api.require_graph(graph)?
-        if page_uuid(found)? != uuid {
-            fail ApiError { message: "Renamed page not found under the new title" }
-        }
-        found
+        renamed
     } catch {
-        ApiError { message } => fail ApiError {
-            message: "Rename could not be verified. $outcome $message"
-        }
+        ApiError { message } => fail unknown(aim, message)
     }
+    if renamed is .None { return not_applied("no page resolves under the new title", aim.retry) }
+    let .Some(found) = renamed else { return not_applied("no page resolves under the new title", aim.retry) }
+    if field(found, "uuid") != .Some(uuid.clone()) {
+        return not_applied("a different page resolves under the new title", aim.retry)
+    }
+    verified_page(found)
 }
 
 
@@ -482,52 +785,86 @@ fn property_value(api: Desktop, uuid: str, key: str) -> std.json.Value needs { h
     doc.to_value()
 }
 
-fn set_property(api: Desktop, graph: str, identity: str, key: str, value: std.json.Value) -> str
+fn set_property(api: Desktop, graph: str, identity: str, key: str, value: std.json.Value) -> Receipt
     needs { http.Client } fails { ApiError } {
     if key.trim() == "" || value.is_null() {
-        fail ApiError { message: "Supply a property key and non-null value; use remove_property to clear it" }
+        fail rejected("supply a property key and a non-null value; use remove_property to clear it")
     }
-    api.require_graph(graph)?
-    let uuid = resolve_block_uuid(api, identity)?
+    let aim = WriteTarget { method: "logseq.Editor.upsertBlockProperty", target: "property '$key' on $identity", retry: REREAD.clone() }
+    let uuid = try {
+        api.require_graph(graph)?
+        let uuid = resolve_block_uuid(api, identity)?
+        api.require_graph(graph)?
+        uuid
+    } catch {
+        ApiError { message } => fail rejected(message)
+    }
+    let before = try {
+        let before = property_value(api, uuid, key)?
+        api.require_graph(graph)?
+        before
+    } catch {
+        ApiError { message } => fail rejected(message)
+    }
+    if before == value {
+        return Receipt { outcome: "already_satisfied", note: "the property already holds that value", block: .None, page: .None, tag: .None }
+    }
     let arg = std.json.encode(uuid)
     let key_arg = std.json.encode(key)
     let value_arg = std.json.encode(value)
-    api.require_graph(graph)?
     let outcome = write_call(api, "logseq.Editor.upsertBlockProperty", "[$arg,$key_arg,$value_arg,null]")
-    try {
+    if outcome != "Logseq responded to the write." { fail write_failed(aim, outcome) }
+    let actual = try {
         api.require_graph(graph)?
         let actual = property_value(api, uuid, key)?
         api.require_graph(graph)?
-        if actual != value { fail ApiError { message: "Property value could not be verified after the write" } }
-        "Property set and verified"
+        actual
     } catch {
-        ApiError { message } => fail ApiError { message: "$outcome $message" }
+        ApiError { message } => fail unknown(aim, message)
     }
+    if actual != value { return not_applied("the property holds a different value after the write", aim.retry) }
+    Receipt { outcome: "verified", note: "", block: .None, page: .None, tag: .None }
 }
 
-fn remove_property(api: Desktop, graph: str, identity: str, key: str) -> str
+fn remove_property(api: Desktop, graph: str, identity: str, key: str) -> Receipt
     needs { http.Client } fails { ApiError } {
     if key.trim() == "" {
-        fail ApiError { message: "Property key is required" }
+        fail rejected("property key is required")
     }
-    api.require_graph(graph)?
-    let uuid = resolve_block_uuid(api, identity)?
+    let aim = WriteTarget { method: "logseq.Editor.removeBlockProperty", target: "property '$key' on $identity", retry: REREAD.clone() }
+    let uuid = try {
+        api.require_graph(graph)?
+        let uuid = resolve_block_uuid(api, identity)?
+        api.require_graph(graph)?
+        uuid
+    } catch {
+        ApiError { message } => fail rejected(message)
+    }
+    let before = try {
+        let before = property_value(api, uuid, key)?
+        api.require_graph(graph)?
+        before
+    } catch {
+        ApiError { message } => fail rejected(message)
+    }
+    if before.is_null() {
+        return Receipt { outcome: "already_satisfied", note: "the property is already absent", block: .None, page: .None, tag: .None }
+    }
     let arg = std.json.encode(uuid)
     let key_arg = std.json.encode(key)
-    api.require_graph(graph)?
     let outcome = write_call(api, "logseq.Editor.removeBlockProperty", "[$arg,$key_arg]")
-    try {
+    if outcome != "Logseq responded to the write." { fail write_failed(aim, outcome) }
+    let after = try {
         api.require_graph(graph)?
-        let target = api.block(uuid, false)?
+        let target_block = api.block(uuid, false)?
         let actual = property_value(api, uuid, key)?
         api.require_graph(graph)?
-        if field(target, "uuid") != .Some(uuid.clone()) || !actual.is_null() {
-            fail ApiError { message: "Property is still present after the write" }
-        }
-        "Property removed and verified"
+        (field(target_block, "uuid") == .Some(uuid.clone()) && actual.is_null())
     } catch {
-        ApiError { message } => fail ApiError { message: "$outcome $message" }
+        ApiError { message } => fail unknown(aim, message)
     }
+    if !after { return not_applied("the property is still present after the write", aim.retry) }
+    Receipt { outcome: "verified", note: "", block: .None, page: .None, tag: .None }
 }
 
 /// The block's `tags` are entity ids. A tag is present when its resolved id is in that list.
@@ -562,73 +899,250 @@ fn has_tag(api: Desktop, uuid: str, tag: u64) -> bool needs { http.Client } fail
     tag_ids(api, uuid)?.contains(tag)
 }
 
-fn add_tag(api: Desktop, graph: str, identity: str, tag: str) -> str needs { http.Client } fails { ApiError } {
+fn add_tag(api: Desktop, graph: str, identity: str, tag: str) -> Receipt needs { http.Client } fails { ApiError } {
     if tag.trim() == "" {
-        fail ApiError { message: "Tag is required" }
+        fail rejected("tag is required")
     }
-    api.require_graph(graph)?
-    let .Some(tag_eid) = tag_id(api, tag)? else {
-        fail ApiError { message: "Tag not found" }
+    let aim = WriteTarget { method: "logseq.DB.addBlockTag", target: "tag '$tag' on $identity", retry: "Resolve the tag with get_tag, then retry. $REREAD" }
+    let (uuid, tag_eid) = try {
+        api.require_graph(graph)?
+        let .Some(tag_eid) = tag_id(api, tag)? else {
+            fail ApiError { message: "tag '$tag' not found; create it with create_tag first" }
+        }
+        let uuid = resolve_block_uuid(api, identity)?
+        api.require_graph(graph)?
+        (uuid, tag_eid)
+    } catch {
+        ApiError { message } => fail rejected(message)
     }
-    let uuid = resolve_block_uuid(api, identity)?
-    let already = has_tag(api, uuid, tag_eid)?
-    api.require_graph(graph)?
-    if already { return "Tag already present" }
+    let already = try {
+        let already = has_tag(api, uuid, tag_eid)?
+        api.require_graph(graph)?
+        already
+    } catch {
+        ApiError { message } => fail rejected(message)
+    }
+    if already {
+        return Receipt { outcome: "already_satisfied", note: "the tag is already present", block: .None, page: .None, tag: .None }
+    }
     let arg = std.json.encode(uuid)
     let tag_arg = std.json.encode(tag_eid)
     let outcome = write_call(api, "logseq.DB.addBlockTag", "[$arg,$tag_arg]")
-    try {
+    if outcome != "Logseq responded to the write." { fail write_failed(aim, outcome) }
+    let found = try {
         api.require_graph(graph)?
         let found = has_tag(api, uuid, tag_eid)?
         api.require_graph(graph)?
-        if !found {
-            fail ApiError { message: "Tag could not be verified after the write" }
-        }
-        "Tag added and verified"
+        found
     } catch {
-        ApiError { message } => fail ApiError { message: "$outcome $message" }
+        ApiError { message } => fail unknown(aim, message)
     }
+    if !found { return not_applied("the tag is not present on the target after the write", aim.retry) }
+    Receipt { outcome: "verified", note: "", block: .None, page: .None, tag: .None }
 }
 
-fn remove_tag(api: Desktop, graph: str, identity: str, tag: str) -> str needs { http.Client } fails { ApiError } {
+fn remove_tag(api: Desktop, graph: str, identity: str, tag: str) -> Receipt needs { http.Client } fails { ApiError } {
     if tag.trim() == "" {
-        fail ApiError { message: "Tag is required" }
+        fail rejected("tag is required")
     }
-    api.require_graph(graph)?
-    let .Some(tag_eid) = tag_id(api, tag)? else {
-        fail ApiError { message: "Tag not found" }
+    let aim = WriteTarget { method: "logseq.DB.removeBlockTag", target: "tag '$tag' on $identity", retry: REREAD.clone() }
+    let (uuid, tag_eid) = try {
+        api.require_graph(graph)?
+        let .Some(tag_eid) = tag_id(api, tag)? else {
+            fail ApiError { message: "tag '$tag' not found" }
+        }
+        let uuid = resolve_block_uuid(api, identity)?
+        api.require_graph(graph)?
+        (uuid, tag_eid)
+    } catch {
+        ApiError { message } => fail rejected(message)
     }
-    let uuid = resolve_block_uuid(api, identity)?
+    let present = try {
+        let present = has_tag(api, uuid, tag_eid)?
+        api.require_graph(graph)?
+        present
+    } catch {
+        ApiError { message } => fail rejected(message)
+    }
+    if !present {
+        return Receipt { outcome: "already_satisfied", note: "the tag is already absent", block: .None, page: .None, tag: .None }
+    }
     let arg = std.json.encode(uuid)
     let tag_arg = std.json.encode(tag_eid)
-    let already = has_tag(api, uuid, tag_eid)?
-    api.require_graph(graph)?
-    if !already { return "Tag already absent" }
     let outcome = write_call(api, "logseq.DB.removeBlockTag", "[$arg,$tag_arg]")
-    try {
+    if outcome != "Logseq responded to the write." { fail write_failed(aim, outcome) }
+    let found = try {
         api.require_graph(graph)?
         let found = has_tag(api, uuid, tag_eid)?
         api.require_graph(graph)?
-        if found {
-            fail ApiError { message: "Tag is still present after the write" }
-        }
-        "Tag removed and verified"
+        found
     } catch {
-        ApiError { message } => fail ApiError { message: "$outcome $message" }
+        ApiError { message } => fail unknown(aim, message)
     }
+    if found { return not_applied("the tag is still present on the target after the write", aim.retry) }
+    Receipt { outcome: "verified", note: "", block: .None, page: .None, tag: .None }
 }
 
 /// Property and tag calls need the entity's UUID: a block UUID, or a page title or UUID.
+/// An entity in Recycle is refused; callers report that as a refusal before their write.
 fn resolve_block_uuid(api: Desktop, identity: str) -> str needs { http.Client } fails { ApiError } {
     if is_uuid(identity) {
         let entity = api.block(identity, false)?
         if field(entity, "uuid") != .Some(identity.clone()) {
             fail ApiError { message: "Logseq returned a different entity UUID" }
         }
+        refuse_recycled(entity, identity, "block")?
         return identity.clone()
     }
     let page = api.page(identity)?
+    refuse_recycled(page, identity, "page")?
     page_uuid(page)?
+}
+
+// ---------- Page listing ----------
+
+@derive(std.Json)
+struct PageEntry {
+    uuid: str
+    title: str
+    /// Logseq's own classification: the page is in its list of tags or of properties.
+    is_tag: bool
+    is_property: bool
+    @std.Json(rename: "created_at")
+    created_at: Option<u64>
+    @std.Json(rename: "updated_at")
+    updated_at: Option<u64>
+}
+
+/// One page of a listing. Logseq returns pages sorted by title; `next_cursor` is the UUID
+/// of the last entry, and the next call continues after it in that order.
+@derive(std.Json)
+struct PageListing {
+    total: u64
+    pages: Vec<PageEntry>
+    @std.Json(omit_empty)
+    next_cursor: Option<str>
+}
+
+fn fold_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// Whether `filter` occurs in `title`, ignoring case for ASCII letters. Other scripts are
+/// matched exactly, because this server does not fold their case.
+fn title_matches(title: str, filter: str) -> bool {
+    let size = filter.len()
+    if size == 0 { return true }
+    if size > title.len() { return false }
+    for start in 0..(title.len() - size + 1) {
+        let same = for at in 0..size {
+            if fold_byte(title.byte(start + at)) != fold_byte(filter.byte(at)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// The UUIDs in a list Logseq returns of tags or properties.
+fn entity_uuids(doc: std.json.Doc, what: str) -> Vec<str> fails { ApiError } {
+    let uuids = Vec.new<str>()
+    let root = doc.root()
+    if root.is_null() { return uuids }
+    if !root.is_array() {
+        fail ApiError { message: "Logseq did not return a list of $what" }
+    }
+    let entries = root.elems()
+    while entries.next(root) is .Some(entry) {
+        let .Some(uuid) = string_field(entry, "uuid") else {
+            fail ApiError { message: "Logseq returned $what without a UUID" }
+        }
+        uuids.push(uuid.clone())
+    }
+    uuids
+}
+
+fn listed_pages(doc: std.json.Doc, tag_uuids: Vec<str>, property_uuids: Vec<str>) -> Vec<PageEntry> fails { ApiError } {
+    let pages = Vec.new<PageEntry>()
+    let root = doc.root()
+    if root.is_null() { return pages }
+    if !root.is_array() {
+        fail ApiError { message: "Logseq did not return a list of pages" }
+    }
+    let entries = root.elems()
+    while entries.next(root) is .Some(entry) {
+        let .Some(uuid) = string_field(entry, "uuid") else {
+            fail ApiError { message: "Logseq returned a page without a UUID" }
+        }
+        let .Some(title) = string_field(entry, "title") else {
+            fail ApiError { message: "Logseq returned a page without a title" }
+        }
+        pages.push(PageEntry {
+            uuid: uuid.clone(),
+            title,
+            is_tag: tag_uuids.contains(uuid.clone()),
+            is_property: property_uuids.contains(uuid.clone()),
+            created_at: number_field(entry, "created-at"),
+            updated_at: number_field(entry, "updated-at"),
+        })
+    }
+    pages
+}
+
+/// Lists the pages of the graph. Logseq has no server-side paging or filtering, so every
+/// call reads the whole page set and this server filters and slices it. A page set larger
+/// than the 512 KB desktop response limit cannot be listed.
+fn list_pages(api: Desktop, args: ListPagesArgs) -> PageListing needs { http.Client } fails { ApiError } {
+    if args.limit == 0 || args.limit > 500 {
+        fail ApiError { message: "Supply a limit from 1 to 500" }
+    }
+    let listed = try {
+        api.require_graph(args.graph)?
+        let pages = api.request("logseq.Editor.getAllPages", "[]")?
+        api.require_graph(args.graph)?
+        let tags = api.request("logseq.DB.getAllTags", "[]")?
+        api.require_graph(args.graph)?
+        let properties = api.request("logseq.DB.getAllProperties", "[]")?
+        api.require_graph(args.graph)?
+        (pages, tags, properties)
+    } catch {
+        ApiError { message } => {
+            // A reply over the size limit is refused by the client, which shows up as a failed
+            // request; that is the only case where the limit is worth mentioning.
+            let hint = if message.contains("desktop API request failed") {
+                " The reply may exceed the 512 KB desktop response limit, which the page list of a large graph can; use get_page for a known title."
+            } else { "" }
+            fail ApiError { message: "The page list could not be read: $message.$hint" }
+        }
+    }
+    let all = listed_pages(listed.0, entity_uuids(listed.1, "tags")?, entity_uuids(listed.2, "properties")?)?
+    let matched = Vec.new<PageEntry>()
+    for index in 0..all.len() {
+        if title_matches(all[index].title, args.filter) {
+            matched.push(all[index].clone())
+        }
+    }
+    let start = if args.cursor == "" { 0 } else {
+        let start = Vec.new<u64>()
+        for index in 0..matched.len() {
+            if matched[index].uuid == args.cursor { start.push(index + 1) }
+        }
+        if start.is_empty() {
+            fail ApiError { message: "The cursor no longer matches a listed page. Start again without a cursor." }
+        }
+        start[0]
+    }
+    let total = matched.len()
+    let end = if start + args.limit < total { start + args.limit } else { total }
+    let pages = Vec.new<PageEntry>()
+    for index in start..end {
+        pages.push(matched[index].clone())
+    }
+    let next_cursor: Option<str> = if end < total { .Some(matched[end - 1].uuid.clone()) } else { .None }
+    PageListing { total, pages: move pages, next_cursor }
 }
 
 // ---------- Native tag lookup and creation ----------
@@ -641,12 +1155,6 @@ struct TagIdentity {
     uuid: str
     title: str
     ident: str = ""
-}
-
-@derive(std.Json)
-struct TagReceipt {
-    outcome: str
-    tag: TagIdentity
 }
 
 /// `status` is `tag`, `ambiguous` (several tags share the name), `ordinary_page` (a page
@@ -736,13 +1244,15 @@ fn list_tags(api: Desktop, graph: str, limit: u64) -> TagPage needs { http.Clien
     TagPage { total, truncated: total > limit, tags: move tags }
 }
 
-fn require_tag_title(title: str) fails { ApiError } {
+/// The title rules for `create_tag`. The first two are Logseq's own; the whitespace rule is
+/// ours. A failure is a refusal before any write.
+fn write_tag_title(title: str) fails { ApiError } {
     let reason = if title.trim() == "" { "tag title is required" }
         else if title.contains("/") { "tag title cannot contain '/'" }
         else if title != title.trim() { "tag title cannot start or end with whitespace" }
         else { "" }
     if reason != "" {
-        fail ApiError { message: "rejected_before_write: $reason. Nothing was written." }
+        fail rejected(reason)
     }
 }
 
@@ -769,27 +1279,27 @@ fn tags_before_write(api: Desktop, title: str) -> Vec<TagIdentity> needs { http.
 /// after any outcome finds the tag by name and returns it without writing again. The graph
 /// is checked before and after each step, but those checks are separate calls: a switch
 /// between the last check and the write is not detected.
-fn create_tag(api: Desktop, graph: str, title: str) -> TagReceipt needs { http.Client } fails { ApiError } {
-    require_tag_title(title)?
-    api.require_graph(graph)?
-    let existing = tags_before_write(api, title)?
-    api.require_graph(graph)?
-    let count = existing.len()
-    if count == 1 {
-        return TagReceipt { outcome: "already_satisfied", tag: existing[0].clone() }
-    }
-    if count > 1 {
-        fail ApiError {
-            message: "rejected_before_write: $count native tags already share the name '$title'. Nothing was written or converted."
+fn create_tag(api: Desktop, graph: str, title: str) -> Receipt needs { http.Client } fails { ApiError } {
+    write_tag_title(title)?
+    try {
+        api.require_graph(graph)?
+        let existing = tags_before_write(api, title)?
+        let count = existing.len()
+        if count > 1 {
+            fail ApiError { message: "$count native tags already share the name '$title'; create_tag does not choose between them" }
         }
-    }
-    if page_exists(api, title)? is .Some(_) {
-        fail ApiError {
-            message: "rejected_before_write: an ordinary page named '$title' already exists. Nothing was written or converted; create_tag does not turn a page into a tag."
+        if count == 1 {
+            api.require_graph(graph)?
+            return Receipt { outcome: "already_satisfied", note: "", block: .None, page: .None, tag: .Some(existing[0].clone()) }
         }
+        if page_exists(api, title)? is .Some(_) {
+            fail ApiError { message: "an ordinary page named '$title' already exists; create_tag does not turn a page into a tag" }
+        }
+        api.require_graph(graph)?
+    } catch {
+        ApiError { message } => fail labelled(message)
     }
     let title_arg = std.json.encode(title)
-    api.require_graph(graph)?
     let outcome = write_call(api, "logseq.DB.createTag", "[$title_arg,null]")
     if outcome != "Logseq responded to the write." {
         // Logseq refuses an unknown method before it invokes anything, so nothing was written.
@@ -798,17 +1308,19 @@ fn create_tag(api: Desktop, graph: str, title: str) -> TagReceipt needs { http.C
             message: "outcome_unknown: logseq.DB.createTag did not confirm the write ($outcome). A tag named '$title' may now exist in the graph. Run create_tag again with the same title and graph; an existing matching tag is returned without another write."
         }
     }
-    try {
+    let found = try {
         api.require_graph(graph)?
         let found = tags_by_name(api, title)?
         api.require_graph(graph)?
-        if found.len() != 1 || found[0].title != title {
-            fail ApiError { message: "the new tag was not found under the requested title" }
-        }
-        TagReceipt { outcome: "verified", tag: found[0].clone() }
+        found
     } catch {
         ApiError { message } => fail ApiError {
-            message: "outcome_unknown: logseq.DB.createTag responded, but the new tag could not be verified ($message). A tag named '$title' may now exist in the graph. Run create_tag again with the same title and graph before writing anything else."
+            message: "outcome_unknown: logseq.DB.createTag responded, but the new tag could not be read back ($message). A tag named '$title' may now exist in the graph. Run create_tag again with the same title and graph before writing anything else."
         }
     }
+    if found.len() != 1 || found[0].title != title {
+        return not_applied("Logseq accepted createTag, but the new tag was not found under the requested title",
+                           "Run create_tag again with the same title and graph; an existing matching tag is returned without another write.")
+    }
+    Receipt { outcome: "verified", note: "", block: .None, page: .None, tag: .Some(found[0].clone()) }
 }

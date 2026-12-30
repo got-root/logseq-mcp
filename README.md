@@ -55,26 +55,87 @@ For background operation, see the [systemd user-service runbook](deploy/README.m
 
 | MCP tool | Purpose |
 | --- | --- |
-| `active_graph`, `get_page`, `get_page_blocks`, `get_block`, `search`, `get_tag`, `list_tags` | Graph identity, lookup, block trees, search and native tag discovery. |
-| `append_note`, `append_block`, `prepend_block`, `insert_block`, `update_block`, `move_block`, `delete_block` | Block mutations with read-back. `append_note` returns a note UUID and an `already_present` flag. |
+| `active_graph`, `get_page`, `get_page_blocks`, `get_block`, `search`, `get_tag`, `list_tags`, `list_pages` | Graph identity, lookup, block trees, search, native tag discovery and page inventory. |
+| `append_note`, `append_block`, `prepend_block`, `insert_block`, `update_block`, `move_block`, `delete_block` | Block mutations. Every call returns a write receipt. |
 | `create_page`, `rename_page`, `delete_page` | Page lifecycle. Supply `parent` to create a sub-page using Logseq's `Title #Page` insertion path. |
 | `move_page` | Reparent an existing page using the desktop move operation. |
-| `create_tag`, `add_tag`, `remove_tag`, `set_property`, `remove_property` | Native tag creation, tag membership and property value mutations with read-back. `add_tag` and `remove_tag` only apply a tag that already exists. |
+| `create_tag`, `add_tag`, `remove_tag`, `set_property`, `remove_property` | Native tag creation, tag membership and property value mutations. `add_tag` and `remove_tag` only apply a tag that already exists. |
+
+### Write receipts
+
+Every write tool reads the target before writing, reads it back after, and
+answers with one JSON receipt. The `outcome` field tells an agent what it
+knows:
+
+| `outcome` | Meaning | Is the graph in the requested state? |
+| --- | --- | --- |
+| `verified` | A write was sent and read-back shows the requested state. | Yes, when the receipt was built. |
+| `already_satisfied` | Read-back already showed the requested state, so no write was sent. | Yes. |
+| `not_applied` | Logseq accepted a write, but read-back shows the requested state did not result. | No. `note` says what was found. |
+
+A receipt carries what the tool changed where that applies: `block` for block
+tools, `page` for page tools and `tag` for `create_tag`. `note` adds what an
+agent needs to know, such as an item being in Recycle.
+
+Read-back checks what each tool names, and nothing more. For `insert_block`
+that is the block's UUID, content and parent; where it landed relative to the
+target, before or after it, is not checked.
+
+Errors carry a label that an agent can match:
+
+- `rejected_before_write:` the request was refused, or a read before the write
+  failed. Nothing was written. Fix the request or read the target again.
+- `unsupported_api:` the Logseq build does not expose the method. Nothing was
+  written.
+- `outcome_unknown:` a write was sent and its result could not be confirmed,
+  because Logseq did not answer, read-back failed, or the active graph changed
+  during the call. The graph may have changed. The message names the method and
+  target and says how to retry.
+
+Retries are safe because every write tool checks the requested state before
+writing. Reuse the same UUIDs, titles and values when retrying an
+`outcome_unknown` error:
+
+- An `append_note` or block retry whose UUID already holds the requested
+  content returns `already_satisfied`.
+- A `delete_block` or `delete_page` retry on an item that is no longer there
+  returns `already_satisfied`. This cannot tell your earlier delete from a
+  delete made elsewhere.
+- A `create_tag` retry finds the tag by name and returns `already_satisfied`.
 
 Use the graph URL for the intended graph; don't substitute the currently open
-graph if it differs. `append_note` checks the active graph immediately before
-the write and verifies the note UUID, content and parent by reading it back.
-Reuse the same note UUID when retrying an unverified write. A matching existing
-note returns `already_present: true`; a conflicting UUID is rejected. These
-checks do not make the desktop graph selection atomic with a write.
-Deletion may move the item to Logseq's Recycle page. A recycled item can still
-resolve by UUID; this tool does not permanently purge it.
+graph if it differs. The active graph is checked after each step that reads from
+Logseq and immediately before every write. These checks do not make the desktop
+graph selection atomic with a write.
 
 Keep tool grants and write approvals in the MCP client. The supplied token
 authenticates the connection to this server; it does not grant different
 permissions per tool. The desktop app determines which graph is open and
 which operations it supports. `create_tag` is a write tool and needs its own
-grant and approval in the client; `get_tag` and `list_tags` are read-only.
+grant and approval in the client; `get_tag`, `list_tags` and `list_pages` are
+read-only.
+
+### Recycle
+
+Deleting does not necessarily remove a page or block for good. Logseq may move
+it to Recycle, where it still exists under its UUID and keeps its title. The
+receipt then says `verified` with a `note` that the item is in Recycle. Without
+that note, the item no longer resolves by its UUID.
+
+A page in Recycle still owns its title. Asked to create a page with that title,
+Logseq restores the recycled page with its old content and UUID instead of
+making a new one. When Logseq reports the recycled page for that title,
+`create_page` refuses the request before writing anything. When Logseq does not
+report it, the write goes ahead, Logseq restores the page, and the receipt is
+`not_applied` with a note naming the restored page's UUID. Either way no new
+page is created. To use that title again, restore the page or delete it
+permanently in Logseq, or choose another title. This server has no tool for
+restoring or purging a recycled page.
+
+A block in Recycle is treated the same way. A write that would change a block
+or page in Recycle, reuse its UUID, or use it as a target or parent is refused
+before anything is sent. The tag and property tools refuse such a target too.
+Creating a tag with the name of a tag that is in Recycle is not refused.
 
 ### Native tags
 
@@ -97,7 +158,8 @@ one:
 `create_tag` is safe to retry with the same title. A retry finds an existing
 native tag by name and returns `{"outcome":"already_satisfied",...}` without
 writing again. Logseq matches tag names without regard to case, so a retry of
-`person` returns an existing `Person` tag and its receipt shows the stored title.
+`person` returns an existing `Person` tag, and the receipt shows the stored
+title.
 
 Its errors carry a label that an agent can match:
 
@@ -115,6 +177,25 @@ The graph is checked before and after each step. These checks are separate
 calls, so a graph switch between the final check and the write, or a switch
 away and back between two checks, is not detected.
 
+### Page inventory
+
+`list_pages` lists the pages of the graph in the title order Logseq returns
+them in.
+
+- `filter` matches text anywhere in a title. Case is ignored for ASCII
+  letters; other scripts are matched exactly.
+- `limit` (default 100, at most 500) bounds one call. When more pages match,
+  the receipt carries `next_cursor`; pass it back to continue after the last
+  page returned. A cursor names a page, so it stops working if that page is
+  renamed or deleted between calls.
+- Each page says `is_tag` and `is_property`, taken from Logseq's own lists of
+  tags and properties. A page can be both.
+
+Logseq has no server-side paging or filtering, so every call reads the whole
+page set and this server filters it. A graph whose page list exceeds the 512
+KB desktop response limit cannot be listed; the tool returns an error that
+says so. `list_pages` does not report whether a page is in Recycle.
+
 ## Validated baseline
 
 - Live OpenCode checks covered discovery after a systemd restart, graph and
@@ -129,3 +210,10 @@ away and back between two checks, is not detected.
   `logseq.DB.getTagsByName` and `logseq.DB.getAllTags`) were confirmed in the
   Logseq 2.0.4 source, not on an installed build. An unsupported build is
   reported as `unsupported_api` rather than by a fallback.
+- The write receipts, the Recycle check in `create_page` and `list_pages`
+  have native fixture coverage only. `list_pages` reads the pages with
+  `logseq.Editor.getAllPages` and classifies them with `logseq.DB.getAllTags`
+  and `logseq.DB.getAllProperties`; these were confirmed in the Logseq 2.0.4
+  source, not on an installed build. The live checks above were made before
+  write receipts existed, when write tools returned plain entities or
+  sentences.
