@@ -168,7 +168,7 @@ fn run_probes(port: u16, calls: Vec<McpProbe>, catalog: mcp.Catalog) -> Vec<str>
     let loopback = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     let api = Desktop { endpoint: "http://127.0.0.1:$port/api", token: FIXTURE_TOKEN }
     let replies = Vec.new<str>()
-    provide { http.DnsLookup, http.ClientFetch(loopback), McpHttp(api, MCP_FIXTURE_TOKEN, catalog) } {
+    provide { http.DnsLookup, http.ClientFetch(loopback), McpHttp(api, MCP_FIXTURE_TOKEN, catalog), tls.Disabled } {
         for call in calls {
             let response = mcp_post(call)
             std.r#test.assert_msg(response.status == 200, "${call.method} ${call.name} returned HTTP ${response.status}: ${response_text(response)} for request ${call.json}")
