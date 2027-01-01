@@ -195,6 +195,50 @@ this server:
   `ui` behavior changes do not reach this server. The expanded
   `banned_knob_name` lint rule produced no new findings.
 
+## What moved between 0.0.28 and 0.0.30
+
+No application or test source changes were needed. The cumulative migration
+preview for 0.0.29 and 0.0.30 reported `0 files would change`, and the build,
+check, lint, and all 27 non-live native tests passed on the new toolchain, with
+0 lint findings as on 0.0.28.
+
+The toolchain pin, the README prerequisite, the CI action pin, the CI
+installer URL, and all seven locked dependencies moved to release commit
+`c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. The lockfile now names
+`refs/tags/v0.0.30` for `http`, `mcp`, and `tls`. Every dependency content hash
+changed; no dependency edge, package version, or capability grant changed, and
+`blood pkg fetch` verified all seven dependencies and left the lockfile
+byte-identical.
+
+The compatibility review covered the published changes that could reach
+this server:
+
+- The 0.0.29 migration has 103 automatic symbol renames. None of the old
+  fully qualified symbols appears in `src/`, and the cumulative rewrite preview
+  found no change to make. 0.0.30 adds no public `std` or package API changes.
+- `mcp.Session.Config.new` still creates a configuration with optional
+  notifications disabled, so the `resource_subscriptions` behavior change does
+  not affect the server. The custom HTTP transport does not use
+  `mcp.http.Server` or `mcp.client`; the MCP request-path tests passed.
+- The server uses the high-level `http` client, listener, and serving APIs.
+  Its desktop endpoint is plain HTTP on IPv4 loopback and provides
+  `tls.Disabled`, so the TLS backend and pooling changes need no source
+  migration. There is no `crypto.awslc` dependency or `.Random` grant to update.
+- The server does not directly use the changed `std.sys.Poller`,
+  `std.ffi.CStr`, `std.os.from_raw`, or Linux watch APIs.
+- The stricter 0.0.30 ownership rules produced no compiler diagnostic in the
+  build or check. Existing fixture coverage exercised the HTTP, MCP, JSON, and
+  response-view paths; all non-live tests passed.
+- `pkg/grammar` is not a dependency, so its new tag-dispatch limits do not reach
+  the server.
+
+The non-Windows AArch64 Clang floor is a CI concern rather than a source
+change: Linux arm64 now needs Clang 18 or newer and macOS arm64 needs Apple
+Clang 17 or newer (or upstream Clang 18+). Local verification ran on Linux
+x86-64. Add the `verify` label to the upgrade PR to validate both ARM64
+release lanes before release; if either runner has an older compiler, install a
+supported Clang or set `BLOOD_CC` in that lane.
+
 ## Sources
 
 - Blood releases: `https://github.com/anomalyco/blood/releases`
